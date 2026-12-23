@@ -1,0 +1,189 @@
+{
+  "manifestVersion": 2,
+  "id": "dingtalk-gateway",
+  "name": "钉钉网关",
+  "version": "1.0.0",
+  "description": "在 Orca 中收发钉钉消息：支持 AI 自动回复、草稿审核、人工接管与多助理路由，开箱即用。",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:read"
+    },
+    {
+      "kind": "terminal:send"
+    }
+  ],
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "dingtalk-gateway-status",
+        "text": "钉钉 · 加载中",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "打开钉钉网关",
+        "command": "dingtalkGateway.openConsole"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "dingtalkGateway.openConsole",
+        "title": "钉钉网关：打开网页版"
+      },
+      {
+        "id": "dingtalkGateway.toggleListening",
+        "title": "钉钉网关：暂停 / 恢复监听"
+      },
+      {
+        "id": "dingtalkGateway.toggleAutoReply",
+        "title": "钉钉网关：开关自动回复总闸"
+      },
+      {
+        "id": "dingtalkGateway.reconnect",
+        "title": "钉钉网关：重新连接入站通道"
+      },
+      {
+        "id": "dingtalkGateway.showStatus",
+        "title": "钉钉网关：查看运行状态"
+      }
+    ],
+    "settings": [
+      {
+        "key": "listeningEnabled",
+        "title": "启用钉钉入站监听",
+        "description": "默认关闭。开启后启动本机 dws 实时监听与可选钉钉企业应用 Stream 连接。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoReplyMasterSwitch",
+        "title": "自动回复全局总开关",
+        "description": "默认关闭。关闭时所有 Bot 回复统一进入待审草稿队列，不会自动外发到钉钉。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "takeoverOnSelf",
+        "title": "本人发言后接管 15 分钟",
+        "description": "仅在当前监听收到本人 ID 且未匹配网关回声时生效，可能漏判或误判。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "draftLifetimeMinutes",
+        "title": "草稿有效期（分钟）",
+        "description": "过期后保留草稿，须重新核对再手动发送。",
+        "type": "number",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "defaultConfidenceThreshold",
+        "title": "默认自动发送置信度阈值",
+        "description": "confidence_threshold 模式下（40%–100%，对应 0.4–1.0）低于该阈值的回复自动降级为待审草稿。",
+        "type": "number",
+        "default": 0.85,
+        "minimum": 0.4,
+        "maximum": 1
+      },
+      {
+        "key": "defaultBotName",
+        "title": "默认绑定的 Orca Bot 名称",
+        "description": "bridge 风格直通默认交接的 Orca Bot，支持按消息来源单独覆盖绑定。",
+        "type": "string",
+        "default": "钉钉对外助理"
+      },
+      {
+        "key": "writePrimaryMode",
+        "title": "默认出站写入模式",
+        "description": "默认 dws_user（直接以 dws 个人身份回复，开箱即用）；可选 bot_first 启用企业机器人优先读写分离。",
+        "type": "string",
+        "default": "dws_user"
+      },
+      {
+        "key": "allowUserFallback",
+        "title": "企业机器人模式允许降级为用户身份发信",
+        "description": "默认关闭。在 bot_first / auto_bot 模式下无可用企业机器人通道时，仅当显式开启才允许降级以个人身份发送。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "decisionRelayEnabled",
+        "title": "启用终端审批回流",
+        "description": "默认关闭。开启后当 Orca 终端 Agent 进入 blocked/waiting 时，脱敏推送短码到钉钉并接收授权裁决人回流。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "rateLimitMaxPerMinute",
+        "title": "每会话每分钟最大自动回复数",
+        "description": "超出限流额度的回复不会静默丢弃，而是降级写入待审草稿队列。",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 60
+      },
+      {
+        "key": "mergeWindowMs",
+        "title": "短时间连发合并窗口（毫秒）",
+        "description": "同一会话同一发送人在该窗口内连续发送的多条消息将合并后一次投递给 Bot。",
+        "type": "integer",
+        "default": 600,
+        "minimum": 0,
+        "maximum": 30000
+      },
+      {
+        "key": "blockCodeBlocks",
+        "title": "出站护栏拦截代码块",
+        "description": "默认开启。检测到 Markdown 代码块（```）时拦截直发并降级到待审草稿队列。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "aiTagOnUserFallback",
+        "title": "用户身份发信时附加 AI 角标",
+        "description": "默认关闭（--ai-tag=false）。开启后以用户身份发信时会保留钉钉 AI 发送角标。",
+        "type": "boolean",
+        "default": false
+      }
+    ],
+    "panels": [
+      {
+        "id": "gateway-panel",
+        "title": "钉钉网关",
+        "icon": "bot",
+        "entry": "src/panel-html.ts",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ]
+  }
+}

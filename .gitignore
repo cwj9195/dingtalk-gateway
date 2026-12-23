@@ -1,0 +1,3 @@
+.orca/
+*.log
+.DS_Store
