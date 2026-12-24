@@ -149,8 +149,10 @@ export const managementScript = String.raw`
       (managing ? ' disabled' : '') + '>' + e(label) + '</button>';
     /** 保留已配置但本次发现失败的助理，避免把未发现误报为已删除。 */
     const names = new Set([snap.settings.defaultBotName, ...state.orcaBots.map(b => b.name),
-      ...snap.bindings.map(r => r.botName), ...snap.sources.map(s => s.policy?.bot || s.botNameOverride)].filter(Boolean));
-    $('manageHeading').textContent = bots ? '回复助理 · ' + names.size :
+      ...snap.bindings.map(r => r.botName), ...snap.sources.filter(s => s.platform !== 'workbuddy').map(s => s.policy?.bot || s.botNameOverride)].filter(Boolean));
+    /** WorkBuddy 在网关内同步返回正文，不挂载 Orca Bot 的 MCP。 */
+    const wbSources = snap.sources.filter(s => s.platform === 'workbuddy');
+    $('manageHeading').textContent = bots ? '回复助理 · ' + (names.size + 1) :
       '回复规则 · ' + snap.bindings.filter(r => r.enabled).length + ' / ' + snap.bindings.length + ' 已启用';
     $('manageNote').textContent = bots ? '管理可用于回复钉钉消息的 AI 助理，可切换默认助理或查看各助理负责的会话。' :
       '为特定私聊、群聊或联系人指定专属助理和回复方式。会话里单独修改的设置优先于通用规则。';
@@ -178,11 +180,18 @@ export const managementScript = String.raw`
     /** 只更新列表，不触碰正在编辑的规则。 */
     const cards = [];
     if (bots) {
+      if (['WorkBuddy', ...wbSources.map(s => s.chatName)].join(' ').toLowerCase().includes(query)) {
+        cards.push('<article class="manage-item"><div class="manage-title"><strong>WorkBuddy</strong>' +
+          '<span class="badge">本机桥接</span></div><small>在私聊或群聊的会话设置中选择平台、检测连接。无需挂载 Orca 回复工具。</small>' +
+          '<div>负责近期会话 ' + wbSources.length + ' 个</div>' +
+          (wbSources.length ? '<div class="btn-group">' + wbSources.map(s => action('source', s.sourceKey,
+            (s.chatType === 'direct' ? '私聊 · ' : '群聊 · ') + (s.chatName || s.senderName))).join('') + '</div>' : '') + '</article>');
+      }
       for (const name of names) {
         /** 当前发现信息，缺失时保留历史关联。 */
         const bot = state.orcaBots.find(item => item.name === name);
         /** 仅展示实际绑定到此助理的近期来源。 */
-        const sources = snap.sources.filter(s => s.policy?.bot === name);
+        const sources = snap.sources.filter(s => s.platform !== 'workbuddy' && s.policy?.bot === name);
         /** 已配置的规则独立于当前是否存在会话。 */
         const rules = snap.bindings.filter(r => r.botName === name);
         if (![name, bot?.specialty, ...sources.map(s => s.chatName), ...rules.map(r => r.name || r.id)]

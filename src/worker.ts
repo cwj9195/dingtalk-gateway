@@ -121,7 +121,6 @@ import {
   checkOrcaBotMcpStatus,
   createBotDeliveryRunner,
   defaultExecFileRunner,
-  deliverMessageToOrcaBot,
   fetchLocalOrcaBots,
   listOrcaBotChats,
   matchRoutingBinding,
@@ -130,6 +129,7 @@ import {
   type RoutingTarget,
   type ExecFileRunner
 } from './routing'
+import { PlatformDelivery, requestBridge } from './platform'
 import { overlappingRules, parseRule } from './rules'
 import { deliveryIdentity, draftReview, takeoverDeadline } from './review'
 import { getDefaultSourcesFilePath, SourceStore } from './sources'
@@ -209,6 +209,8 @@ export interface InboundHandleResult {
 
 /** Worker 运行时外部依赖适配器（默认使用真实 Node 22 原生实现，测试可按需覆盖）。 */
 export interface GatewayRuntimeAdapter {
+  /** 测试可替换本机 WorkBuddy 请求，避免操作真实会话。 */
+  workBuddyRequest?: typeof requestBridge
   /** 拉起只读 dws 监听子进程。 */
   spawnDws(command: string, args: readonly string[], env: Record<string, string | undefined>): ChildProcess
   /** 查询群成员并生成拼图，测试可替换网络与命令行调用。 */
@@ -556,6 +558,8 @@ export class DingTalkGatewayRuntime {
   private readonly rateLimiter = new ConversationRateLimiter()
   private readonly safetyController = new SafetyController()
   private readonly tokenStore = new ReplyTokenStore()
+  /** 按来源串行发送 WorkBuddy 请求，不影响 Orca 异步回调。 */
+  private readonly platforms: PlatformDelivery
   private readonly sourceStore: SourceStore
   private readonly merger: MessageMerger
   private readonly decisionRelay: DecisionRelayController
@@ -632,6 +636,7 @@ export class DingTalkGatewayRuntime {
   constructor(orca: OrcaWorkerApi, adapter: GatewayRuntimeAdapter) {
     this.orca = orca
     this.adapter = adapter
+    this.platforms = new PlatformDelivery(adapter.workBuddyRequest)
     this.botDelivery = createBotDeliveryRunner(adapter.execRunner, adapter.mcpScriptPath)
     this.sourceStore = new SourceStore({
       filePath: adapter.sourcesFilePath ?? getDefaultSourcesFilePath(),
@@ -738,6 +743,7 @@ export class DingTalkGatewayRuntime {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.platforms.stop()
     clearTimeout(this.deadlineTimer)
     this.safetyController.dispose()
 
@@ -1786,6 +1792,19 @@ export class DingTalkGatewayRuntime {
       return { status: 405, body: { ok: false, error: 'method_not_allowed' } }
     }
 
+    if (pathname === '/api/workbuddy/health') {
+      try {
+        /** 不返回进程号、访问令牌或本地路径。 */
+        const { status, data } = await (this.adapter.workBuddyRequest ?? requestBridge)('health', {})
+        if (status === 200 && 'ok' in data && data.ok === true && 'extensionId' in data && data.extensionId === 'ding-session-check') {
+          return { status: 200, body: { ok: true } }
+        }
+      } catch {
+        // 未安装、未激活、令牌过期统一提示检查本机服务。
+      }
+      return { status: 503, body: { ok: false, message: '未连接，请检查 WorkBuddy 网关扩展' } }
+    }
+
     if (pathname === '/api/test/simulate-inbound') {
       return this.handleSimulateInboundRequest(body)
     }
@@ -1925,7 +1944,12 @@ export class DingTalkGatewayRuntime {
       if (!sourceKey) {
         return { status: 400, body: { ok: false, error: 'invalid_params', message: '缺少 sourceKey' } }
       }
+      if (body.platform !== undefined && body.platform !== 'orca' && body.platform !== 'workbuddy') {
+        return { status: 400, body: { ok: false, message: '不支持的处理平台' } }
+      }
+      /** 未传平台时兼容旧客户端的局部更新。 */
       const patch: SourceConfigPatch = {
+        ...(body.platform ? { platform: body.platform } : {}),
         sourceKey,
         ...(body.botNameOverride !== undefined
           ? {
@@ -2565,10 +2589,13 @@ export class DingTalkGatewayRuntime {
    * @returns 更新后的来源记录或 null。
    */
   private async updateSourceConfig(patch: SourceConfigPatch) {
+    /** 更新前的独立副本用于识别平台切换与在途消息降级。 */
     const before = this.sourceStore.get(patch.sourceKey)
+    /** 以来源存储实际接受的配置为准。 */
     const updated = this.sourceStore.updateSourceConfig(patch)
     if (!updated) return null
 
+    if (before?.platform !== updated.platform || before?.replyModeOverride !== updated.replyModeOverride) this.tokenStore.requireReview(patch.sourceKey)
     if (before && updated.session === null && before.session !== null) {
       this.sessions.delete(updated.conversationId)
       await this.orca.storage.set(
@@ -2600,6 +2627,11 @@ export class DingTalkGatewayRuntime {
 
     if (sourceKey) {
       const before = this.sourceStore.get(sourceKey)
+      if (before?.platform === 'workbuddy') {
+        await this.platforms.reset(sourceKey, this.orca.secrets)
+        this.tokenStore.requireReview(sourceKey)
+        return { cleared: true, source: before, conversationId: before.conversationId }
+      }
       if (before) {
         const prevConvId = before.session?.conversationId
         updatedSource = this.sourceStore.resetSourceSession(sourceKey)
@@ -3307,12 +3339,18 @@ export class DingTalkGatewayRuntime {
     delete draft.rewriteError
     this.broadcastState()
     try {
-      /** CLI 投递成功只表示受理，实际结果由 MCP 异步回写。 */
-      const result = await deliverMessageToOrcaBot({
+      /** 改写沿用草稿平台，不复用正常对话。 */
+      const result = await this.platforms.deliver({
+        platform: draft.platform, sourceKey: draft.sourceKey ?? draft.conversationId,
         message, binding: { ...binding, replyMode: 'draft_only' }, tokenContext, existingSession: null,
-        orcaBin: this.adapter.resolveOrcaCliBin(), execRunner: this.botDelivery.run, now: this.adapter.now()
-      })
+        orcaBin: draft.platform ? '' : this.adapter.resolveOrcaCliBin(), execRunner: this.botDelivery.run, now: this.adapter.now()
+      }, this.orca.secrets)
       if (!result.ok) throw new Error(result.error || '请求改写失败')
+      if (result.candidate) {
+        /** 走同一改写令牌校验及候选保存逻辑。 */
+        const response = await this.handleLoopbackSubmitReply({ replyToken: tokenContext.token, text: result.candidate, confidence: 0 })
+        if (response.status !== 200) throw Error('改写回执已失效')
+      }
     } catch (error) {
       if (this.rewrites.get(draft.id)?.token === tokenContext.token) this.rewrites.delete(draft.id)
       this.broadcastState()
@@ -3666,7 +3704,8 @@ export class DingTalkGatewayRuntime {
       : !this.settings.listeningEnabled ? '监听已暂停'
       : binding.replyMode === 'notify_only' ? '仅通知'
       : !this.settings.autoReplyMasterSwitch ? '全局自动回复已关闭'
-      : binding.replyMode === 'draft_only' ? '由我审核' : '允许自动回复'
+      : binding.replyMode === 'draft_only' || (binding.platform && binding.replyMode === 'confidence_threshold')
+        ? '由我审核' : '允许自动回复'
     /** 独立回复不复用已过期或未保存的临时 webhook。 */
     const manualMode = binding?.writeMode ?? writeModeFromPrimary(this.settings.writePrimaryMode)
     /** 目标、发送身份或消息变化后必须由用户重新确认。 */
@@ -3677,9 +3716,11 @@ export class DingTalkGatewayRuntime {
           latest.status, latest.senderOpenDingTalkId, latest.senderUserId, source.conversationId,
           manualMode, manualLabel, this.channelConfig.dwsProfile, this.selfIdentity?.userId, this.robotCode])).digest('hex') : '',
       bot: binding?.botName ?? '', lines: binding ? [
-      '助理 · ' + binding.botName + '（' + (source?.botNameOverride ? '会话指定' : origin) + '）',
+      '助理 · ' + binding.botName + '（' + (binding.platform || source?.botNameOverride ? '会话指定' : origin) + '）',
       '方式 · ' + modes[binding.replyMode] + '（' + (source?.replyModeOverride ? '会话指定' : rule ? origin : '默认策略') + '）',
-      binding.replyMode === 'confidence_threshold'
+      binding.platform && binding.replyMode === 'confidence_threshold'
+        ? 'WorkBuddy 未提供置信度，转人工审核'
+        : binding.replyMode === 'confidence_threshold'
         ? '阈值 · ' + Math.round(binding.confidenceThreshold * 100) + '%（' + (source?.confidenceThresholdOverride != null ? '会话指定' : origin) + '）'
         : '当前模式不检查置信度',
       '身份 · ' + deliveryIdentity(binding.writeMode, this.settings.allowUserFallback) + '（' + origin + '）'
@@ -3695,17 +3736,19 @@ export class DingTalkGatewayRuntime {
    * @param source 已存来源及覆盖项。
    * @param explicitBotName 演练时指定的目标。
    * @param matchedRule 已匹配的规则，缺省时按消息计算。
-   * @returns 生效的 RoutingBinding 或 null（不触发 Bot）。
+   * @returns 含平台选择的生效路由，未命中则返回 null。
    */
   private resolveEffectiveRouting(
     message: RoutingTarget,
     source: SourceRecord | null,
     explicitBotName?: string,
     matchedRule = matchRoutingBinding(message, this.bindings)
-  ): RoutingBinding | null {
-
+  ): (RoutingBinding & Pick<SourceRecord, 'platform'>) | null {
+    /** 显式演练指定 Orca Bot 时仅演练该 Bot。 */
+    const workBuddy = !explicitBotName && source?.platform === 'workbuddy'
+    /** 平台选择独立于 Bot 命名，避免同名 Orca 助理误路由。 */
     const resolvedBotName = (
-      explicitBotName ||
+      (workBuddy ? 'WorkBuddy' : explicitBotName) ||
       source?.botNameOverride ||
       matchedRule?.botName ||
       this.settings.defaultBotName ||
@@ -3714,9 +3757,10 @@ export class DingTalkGatewayRuntime {
 
     if (!resolvedBotName) return null
 
+    /** 普通群消息仍需已有群规则或 Orca 的显式助理绑定。 */
     const shouldRoute =
       Boolean(explicitBotName) ||
-      Boolean(source?.botNameOverride) ||
+      (!workBuddy && Boolean(source?.botNameOverride)) ||
       Boolean(matchedRule) ||
       message.eventType === 'direct' ||
       message.eventType === 'at_me'
@@ -3735,9 +3779,10 @@ export class DingTalkGatewayRuntime {
       matchedRule?.writeMode ?? writeModeFromPrimary(this.settings.writePrimaryMode)
 
     return {
+      ...(workBuddy ? { platform: 'workbuddy' as const } : {}),
       id: explicitBotName
         ? 'simulate-override'
-        : source?.botNameOverride
+        : !workBuddy && source?.botNameOverride
           ? 'source-override'
           : matchedRule?.id ?? 'bridge-default',
       enabled: true,
@@ -3753,7 +3798,7 @@ export class DingTalkGatewayRuntime {
 
   /**
    * 处理合并窗口到期后的入站消息：下载图片、写入来源滑动历史（落盘 sources.json 并推送 SSE）、
-   * 执行路由与一次性 replyToken 签发并投递给 Orca Bot。
+   * 签发一次性 replyToken 并投递给来源选择的平台。
    *
    * @param message 合并后的标准入站消息。
    * @param options 可选 Dry-Run 演练与显式目标 Bot 覆盖。
@@ -3860,9 +3905,11 @@ export class DingTalkGatewayRuntime {
     })
     const ruleName = binding.name || binding.id
 
+    /** 固定来源、处理平台与发送策略，平台返回内容不能改变目标。 */
     const tokenContext = this.tokenStore.issue(
       {
         sourceKey,
+        platform: binding.platform,
         conversationId: message.conversationId,
         chatName: message.chatName,
         eventType: message.eventType,
@@ -3892,8 +3939,11 @@ export class DingTalkGatewayRuntime {
       (source?.session && source.session.botName === binding.botName ? source.session : null) ??
       (storedSession && storedSession.botName === binding.botName ? storedSession : null)
 
-    const orcaBin = this.adapter.resolveOrcaCliBin()
-    const delivery = await deliverMessageToOrcaBot({
+    /** WorkBuddy 无需解析或执行 Orca CLI。 */
+    const orcaBin = binding.platform === 'workbuddy' ? '' : this.adapter.resolveOrcaCliBin()
+    /** 每条入站只投递一次，结果未知时不切换平台。 */
+    const delivery = await this.platforms.deliver({
+      platform: binding.platform, sourceKey,
       message,
       binding,
       tokenContext,
@@ -3904,9 +3954,12 @@ export class DingTalkGatewayRuntime {
       orcaBin,
       execRunner: this.botDelivery.run,
       now: this.adapter.now()
-    })
+    }, this.orca.secrets)
 
+    if (this.disposed) return { sourceKey, messageId: message.messageId, conversationId: message.conversationId,
+      delivered: false, session: null, error: '网关已停止' }
     if (!delivery.ok) {
+      if (binding.platform) this.tokenStore.consume(tokenContext.token, this.adapter.now())
       if (!isDryRun) {
         const triggered = this.safetyController.recordError(
           this.safetyPolicy,
@@ -3928,7 +3981,7 @@ export class DingTalkGatewayRuntime {
         knowledgeRefs: qualityAug.knowledgeRefs,
         ruleName,
         deliveryState: 'failed',
-        decision: '助理投递失败，未自动回复'
+        decision: binding.platform ? delivery.error || 'WorkBuddy 未生成回复' : '助理投递失败，未自动回复'
       })
       this.log(
         `投递给 Bot「${binding.botName}」失败（cli=${orcaBin}, dryRun=${isDryRun}）：${delivery.error ?? '未知错误'}`
@@ -3986,6 +4039,19 @@ export class DingTalkGatewayRuntime {
       conversationId: message.conversationId,
       botName: binding.botName
     })
+    if (delivery.candidate) {
+      /** WorkBuddy 无可信评分，阈值策略必须降级审核。 */
+      const response = await this.handleLoopbackSubmitReply({
+        replyToken: tokenContext.token, text: delivery.candidate, confidence: 0
+      })
+      if (response.status !== 200) {
+        this.sourceStore.updateMessageStatus({ sourceKey, messageId: message.messageId,
+          updatedAt: this.adapter.now(), deliveryState: 'failed', decision: '回复未被网关接受，请人工核对' })
+        this.broadcastState()
+        return { sourceKey, messageId: message.messageId, conversationId: message.conversationId,
+          botName: binding.botName, delivered: false, session: null, error: '回复未被网关接受' }
+      }
+    }
     this.broadcastState()
     return {
       sourceKey,
@@ -4057,10 +4123,12 @@ export class DingTalkGatewayRuntime {
       const finishedAt = this.adapter.now()
       const latency = buildLatency(outboundSendMs, finishedAt)
       const draftText = guardrail.sanitizedText || payload.text.trim()
+      /** 记录原平台，改写不会误投当前新绑定的助理。 */
       const draft: DraftItem = toStrictJson<DraftItem>({
         id: `draft-${randomBytes(4).toString('hex')}`,
         sourceKey,
         bindingId: ctx.bindingId,
+        ...(ctx.platform ? { platform: ctx.platform } : {}),
         botName: ctx.botName,
         conversationId: ctx.conversationId,
         chatName: ctx.chatName,
@@ -4167,6 +4235,7 @@ export class DingTalkGatewayRuntime {
     }
 
     if (replyMode === 'confidence_threshold') {
+      if (ctx.platform === 'workbuddy') return enqueueDraft('WorkBuddy 未提供置信度，需手动审核', 'draft_queued')
       const threshold = clampConfidenceThreshold(
         ctx.confidenceThreshold ??
           binding?.confidenceThreshold ??

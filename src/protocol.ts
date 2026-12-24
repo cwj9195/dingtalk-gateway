@@ -699,6 +699,8 @@ export interface SourceMessageRecord {
 
 /** 以消息来源（单聊发送人或群聊）为中心的滑动历史与独立配置记录。 */
 export interface SourceRecord {
+  /** 缺省沿用 Orca，两个平台分别维护上下文。 */
+  platform?: 'orca' | 'workbuddy'
   /** 会话原图、个人头像或群成员拼图的数据地址。 */
   avatarUrl?: string
   /** 在最近会话之前展示，不改变真实活动时间。 */
@@ -764,6 +766,8 @@ export interface SourceRecord {
 
 /** 按来源更新独立配置的请求载荷。 */
 export interface SourceConfigPatch {
+  /** 来源处理平台，草稿改写时沿用生成平台。 */
+  platform?: SourceRecord['platform']
   /** 目标来源键。 */
   sourceKey: string
   /** 覆盖绑定的 Bot 名称（传空字符串或 null 表示恢复跟随全局默认）。 */
@@ -776,6 +780,8 @@ export interface SourceConfigPatch {
 
 /** 待审草稿队列条目。 */
 export interface DraftItem {
+  /** 来源处理平台，草稿改写时沿用生成平台。 */
+  platform?: SourceRecord['platform']
   /** 改写候选不会自动覆盖编辑稿，必须人工采用。 */
   candidate?: string
   /** 本轮改写等待截止时间，仅快照提供。 */

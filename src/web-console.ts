@@ -1251,6 +1251,7 @@ ${consoleViewsCss}
 
   /** @param source 最近来源。@returns 当前规则分配的助理名称。 */
   function effectiveBotForSource(source) {
+    if (source?.platform === 'workbuddy') return 'WorkBuddy';
     if (source?.policy) return source.policy.bot;
     /** 旧快照缺少策略时使用全局助理。 */
     const defBot = (state.snapshot && state.snapshot.settings && state.snapshot.settings.defaultBotName) || '钉钉对外助理';
@@ -1456,7 +1457,7 @@ ${consoleViewsCss}
       /** 列表只提示接管和非默认分配，完整身份保留在会话标题。 */
       const bot = s.policy?.until
         ? (s.policy.until < 0 ? '我在回复 · 手动恢复' : '接管至 ' + new Date(s.policy.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
-        : s.policy && !s.policy.bot ? '未分配' : s.policy?.bot !== state.snapshot.settings.defaultBotName ? s.policy?.bot : '';
+        : s.platform === 'workbuddy' ? 'WorkBuddy' : s.policy && !s.policy.bot ? '未分配' : s.policy?.bot !== state.snapshot.settings.defaultBotName ? s.policy?.bot : '';
       /** 优先展示实际命中的历史片段。 */
       const hit = state.search ? s.messages.findLast(historyHit) : null;
       /** 来源状态与名称分开转义。 */
@@ -1521,10 +1522,10 @@ ${consoleViewsCss}
 
   /**
    * @param source 当前会话。
-   * @returns 可比较的三项覆盖设置，不包括消息和轮次。
+   * @returns 可比较的平台与覆盖设置，不包括消息和轮次。
    */
   function sourcePolicy(source) {
-    return JSON.stringify([source.botNameOverride, source.replyModeOverride, source.confidenceThresholdOverride]);
+    return JSON.stringify([source.platform || 'orca', source.botNameOverride, source.replyModeOverride, source.confidenceThresholdOverride]);
   }
 
   /** 打开独立的会话设置表单，仅用户打开时初始化。@param source 操作目标。 */
@@ -1547,6 +1548,8 @@ ${consoleViewsCss}
 
     /** 以来源键恢复尚未保存的规则，避免切换会话串用。 */
     const pending = state.sourceEdits.get(source.sourceKey);
+    /** 未保存选择只改变本地展示，投递使用已保存的平台。 */
+    const platform = pending?.platform || source.platform || 'orca';
     /** 回复模式留空表示沿用来源匹配规则。 */
     const curMode = pending ? pending.mode : source.replyModeOverride || '';
     /** 阈值以百分数展示，保留尚未提交的空值。 */
@@ -1569,7 +1572,11 @@ ${consoleViewsCss}
     $('sourceSettingsTitle').textContent = (source.chatName || source.senderName) + ' · 会话设置';
     $('sourceDetails').innerHTML =
       '<div class="conv-controls">' +
-        '<label ><span>负责助理</span>' +
+        '<label><span>处理平台</span><select id="srcPlatform">' +
+          '<option value="orca">Orca</option><option value="workbuddy">WorkBuddy</option></select></label>' +
+        '<div id="wbOptions"><small>每个联系人或群聊独立续聊，仅处理纯文本。群聊沿用群规则和 @我 条件。按置信度回复时转人工审核。</small>' +
+          '<div class="btn-group"><button type="button" id="wbHealth">检测本机连接</button><span role="status" id="wbState"></span></div></div>' +
+        '<label id="orcaBotField"><span>负责助理</span>' +
           '<select id="srcBotSelect">' + buildBotOptionsHtml(pending ? pending.bot : source.botNameOverride || '', true) + '</select>' +
         '</label>' +
         '<label ><span>回复模式</span>' +
@@ -1585,6 +1592,7 @@ ${consoleViewsCss}
           '<input id="srcThresholdInput" type="number" min="40" max="100" placeholder="沿用默认值" value="' + escapeHtml(curThresholdPct) + '"  />' +
         '</label>' +
         '<div class="btn-group"><button id="resetSrcCfgBtn">恢复默认</button><button class="primary" id="saveSrcCfgBtn">保存会话设置</button></div>' +
+        '<button type="button" id="resetSessionBtn">开启新上下文</button>' +
         '<small id="sourceDirty" role="status"></small>' +
       '</div>' +
       '<div class="conv-controls" style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px;">' +
@@ -1607,7 +1615,7 @@ ${consoleViewsCss}
           '<span>工具操作对象 · ' + escapeHtml(boundBot) + '</span>' +
           '<button id="checkMcpBtn">检测 MCP</button>' +
           '<button id="attachMcpBtn" class="primary">一键挂载 MCP</button>' +
-          '<button id="resetSessionBtn">开启新上下文</button>' +
+
         '</div>' +
       '</div>' +
       '<div id="currentPolicy" class="msg-text"></div></details>' +
@@ -1623,27 +1631,49 @@ ${consoleViewsCss}
           '<div class="btn-group"><button type="button" class="primary" id="saveSrcContactBtn">保存联系人档案</button></div></div></details>' +
         '</div>';
       })();
+    $('srcPlatform').value = platform;
+    /** 仅按用户操作检测连接，不向 WorkBuddy 发送聊天内容。 */
+    $('wbHealth').onclick = async () => {
+      /** 防止切换来源后将旧请求的状态填入新表单。 */
+      const status = $('wbState');
+      status.textContent = '检测中…';
+      try {
+        await apiPost('/api/workbuddy/health');
+        status.textContent = '已连接';
+      } catch (error) { status.textContent = error.message; }
+    };
     renderPolicy();
-    /** 隐藏无关阈值，保留历史自定义值及未保存的输入。 */
-    function syncThreshold() {
-      $('thresholdField').hidden = ($('srcModeSelect').value || source.policy?.mode) !== 'confidence_threshold' && !$('srcThresholdInput').value;
+    /** 按当前平台及模式显示配置，保留未保存的另一端选项。 */
+    function syncPlatformControls() {
+      /** 不清空 Orca 绑定，切回时保留原上下文。 */
+      const wb = $('srcPlatform').value === 'workbuddy';
+      $('srcModeSelect').querySelector('option[value="confidence_threshold"]').textContent =
+        wb ? '按置信度（WorkBuddy 转人工审核）' : '有把握时自动回复';
+      $('wbOptions').hidden = !wb;
+      $('orcaBotField').hidden = wb;
+      $('srcSessionSelect').closest('.conv-controls').hidden = wb || source.platform === 'workbuddy';
+      $('checkMcpBtn').closest('.conv-header-top').hidden = wb || source.platform === 'workbuddy';
+      $('resetSessionBtn').disabled = $('srcPlatform').value !== (source.platform || 'orca');
+      $('resetSessionBtn').textContent = '重置 ' + (wb ? 'WorkBuddy' : 'Orca') + ' 上下文';
+      $('thresholdField').hidden = wb || ($('srcModeSelect').value || source.policy?.mode) !== 'confidence_threshold' && !$('srcThresholdInput').value;
     }
-    syncThreshold();
+    syncPlatformControls();
 
     /** 记录当前表单值与编辑起点，实时推送不应覆盖本地规则。 */
     function rememberSettings() {
-      syncThreshold();
+      syncPlatformControls();
       state.sourceEdits.set(source.sourceKey, {
-        bot: $('srcBotSelect').value, mode: $('srcModeSelect').value,
+        platform: $('srcPlatform').value, bot: $('srcBotSelect').value, mode: $('srcModeSelect').value,
         threshold: $('srcThresholdInput').value, base: pending?.base ?? sourcePolicy(source)
       });
       $('sourceDirty').textContent = '尚未保存 · 仅影响本会话';
     }
-    for (const id of ['srcBotSelect', 'srcModeSelect', 'srcThresholdInput']) {
+    for (const id of ['srcPlatform', 'srcBotSelect', 'srcModeSelect', 'srcThresholdInput']) {
       $(id).oninput = $(id).onchange = rememberSettings;
     }
     if (pending) $('sourceDirty').textContent = '尚未保存 · 仅影响本会话';
     $('resetSrcCfgBtn').onclick = () => {
+      $('srcPlatform').value = 'orca';
       $('srcBotSelect').value = $('srcModeSelect').value = $('srcThresholdInput').value = '';
       rememberSettings();
     };
@@ -1688,7 +1718,7 @@ ${consoleViewsCss}
       try {
         const res = await apiPost('/api/sources/reset-session', { sourceKey: source.sourceKey });
         state.snapshot = res.snapshot;
-        showToast('已重置该来源 Orca 会话，旧会话已保留在下方列表可随时切回');
+        showToast(source.platform === 'workbuddy' ? '下次消息将创建新的 WorkBuddy 会话' : '已重置该来源 Orca 会话，旧会话已保留在下方列表可随时切回');
         refreshDetails();
       } catch (err) { showToast(err.message, 'danger'); }
     };
@@ -1785,12 +1815,15 @@ ${consoleViewsCss}
         if (sourcePolicy(latest) !== (pending?.base ?? sourcePolicy(source))) {
           if (!window.confirm('此会话设置已在其他地方变更。仍要覆盖吗？')) return;
         }
+        /** Orca 选择仅在该平台下提交。 */
         const botVal = $('srcBotSelect').value;
         const modeVal = $('srcModeSelect').value;
         const thRaw = $('srcThresholdInput').value.trim();
+        /** 平台与来源覆盖项一次提交，避免切换时出现中间状态。 */
         const payload = {
           sourceKey: source.sourceKey,
-          botNameOverride: botVal || null,
+          platform: $('srcPlatform').value,
+          ...($('srcPlatform').value === 'orca' ? { botNameOverride: botVal || null } : {}),
           replyModeOverride: modeVal || null,
           confidenceThresholdOverride: thRaw ? Math.min(100, Math.max(40, Number(thRaw))) / 100 : null
         };
@@ -2519,7 +2552,7 @@ ${consoleViewsCss}
 
     const maxTurns = (snap.settings && snap.settings.maxTurnsPerChat) || 0;
     const source = (snap.sources || []).find((s) => s.sourceKey === state.selectedSourceKey);
-    $('kvSession').textContent = source && source.session
+    $('kvSession').textContent = source?.platform === 'workbuddy' ? 'WorkBuddy · 独立上下文' : source && source.session
       ? (source.session.botName + ' / ' + String(source.session.chatId || '').slice(0, 8) + '（轮次 ' + (source.session.turnCount != null ? source.session.turnCount : 1) + '/' + (maxTurns > 0 ? maxTurns : '∞') + '）')
       : '未创建（将新建）';
 

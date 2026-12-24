@@ -28,6 +28,8 @@ export interface GuardrailResult {
 
 /** 与一次性 replyToken 严格绑定的原始会话上下文。 */
 export interface ReplyTokenContext {
+  /** 保留投递时的平台，不受后续会话切换影响。 */
+  readonly platform?: import('./protocol').SourceRecord['platform']
   /** 接管前已经交给助理的请求只能转待审，恢复后也不自动补发。 */
   manualReview?: boolean
   /** 仅允许写回候选的原稿 ID，不能进入自动发送分支。 */

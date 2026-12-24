@@ -4119,3 +4119,85 @@ describe('专项回归：安全中心、质量与知识库、数据概览、消�
     assert.ok(html.includes('id="statusEmergencyBtn"'), '全局状态栏应提供统一的紧急停止控制')
   })
 })
+
+test('平台按来源独立选择，WorkBuddy 回到审核、保留 Orca 会话且失败不转投', async () => {
+  /** 只记录模拟端的会话与消息标识，检查单端和续聊。 */
+  const prompts: string[] = []
+  /** 记录所有实际进入 Orca 投递分支的调用。 */
+  let orcaCalls = 0
+  /** 模拟服务按创建顺序签发独立密钥。 */
+  let created = 0
+  /** 记录任何不应发生的外发尝试。 */
+  let outbound = 0
+  setGatewayRuntimeAdapter({
+    persistRuntimeFile: false, persistSourcesFile: false,
+    workBuddyRequest: async (route, body, key) => {
+      if (route === 'create') {
+        created++
+        return { status: 200, data: { ok: true, conversationId: 'wb' + created, sessionKey: 'test-key-' + created } }
+      }
+      prompts.push(body.conversationId + '/' + body.messageId + '/' + key)
+      if (body.messageId === 'failure') return { status: 502, data: { ok: false } }
+      return { status: 200, data: { ok: true, state: 'completed', conversationId: body.conversationId, assistantText: '候选回复' } }
+    },
+    execRunner: async (_, args) => {
+      if (args[0] === 'chat' && args[1] === 'message') outbound++
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        orcaCalls++
+        return { stdout: JSON.stringify({ ok: true, result: { chatId: 'original' } }), stderr: '', exitCode: 0 }
+      }
+      return { stdout: '{}', stderr: '', exitCode: 0 }
+    }
+  })
+  /** 仅使用模拟宿主，禁止启动真实监听。 */
+  const host = mockHost({ settings: { listeningEnabled: false, mergeWindowMs: 0, defaultBotName: 'OrcaBot', autoReplyMasterSwitch: false } })
+  /** 挂载实际 Worker，覆盖来源存储、平台路由和草稿处理。 */
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    /** 每条消息使用唯一来信文本，避免被跨通道去重。 */
+    const runtime = getActiveGatewayRuntime()!
+    /** 通过真实入站入口模拟私聊或群内提及。
+     * @param id 来源事件标识。
+     * @param direct 是否为私聊。
+     * @returns 本轮网关处理任务。
+     */
+    const receive = (id: string, direct = false) => runtime.ingestInboundMessage(makeMessage({
+      messageId: id, text: '模拟来源消息 ' + id, receivedAt: Date.now(),
+      ...(direct ? { eventType: 'direct', chatType: 'direct', conversationId: 'direct1' } : {})
+    }))
+    /** 以群 ID 隔离群会话。 */
+    const sourceKey = 'group:cid_group_1'
+    await receive('first')
+    await receive('direct-first', true)
+    assert.equal(orcaCalls, 2)
+    await worker.request('gateway.updateSourceConfig', { sourceKey, platform: 'workbuddy' })
+    await worker.request('gateway.updateSourceConfig', { sourceKey: 'direct:open_sender_1', platform: 'workbuddy' })
+    await Promise.all([receive('a'), receive('b')])
+    await receive('c', true)
+    assert.deepEqual(prompts, ['wb1/a/test-key-1', 'wb1/b/test-key-1', 'wb2/c/test-key-2'])
+    assert.equal(runtime.getSnapshot().drafts.filter(d => d.platform === 'workbuddy').length, 3)
+    assert.equal(JSON.stringify(runtime.getSnapshot()).includes('test-key-'), false)
+    await worker.request('gateway.updateSourceConfig', { sourceKey, platform: 'orca' })
+    assert.equal(runtime.getSnapshot().sources.find(s => s.sourceKey === sourceKey)?.session?.chatId, 'original')
+    await receive('back')
+    assert.equal(orcaCalls, 3)
+    await worker.request('gateway.updateSourceConfig', { sourceKey, platform: 'workbuddy' })
+    await receive('failure')
+    assert.equal(prompts.at(-1), 'wb1/failure/test-key-1')
+    assert.equal(orcaCalls, 3)
+    await worker.request('gateway.resetSourceSession', { sourceKey })
+    await receive('fresh')
+    assert.equal(prompts.at(-1), 'wb3/fresh/test-key-3')
+    await worker.request('gateway.updateSourceConfig', { sourceKey, replyModeOverride: 'notify_only' })
+    await receive('notify')
+    await worker.request('gateway.updateSourceConfig', { sourceKey, replyModeOverride: 'confidence_threshold' })
+    await worker.request('gateway.updateSettings', { autoReplyMasterSwitch: true })
+    await receive('review')
+    assert.ok(runtime.getSnapshot().drafts.some(d => d.messageId === 'review' && d.reason.includes('未提供置信度')))
+    await runtime.ingestInboundMessage(makeMessage({ messageId: 'ordinary', eventType: 'group', text: '普通群消息不自动触发' }))
+    assert.equal(prompts.length, 6)
+    assert.equal(outbound, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})

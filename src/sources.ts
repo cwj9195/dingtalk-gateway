@@ -247,6 +247,7 @@ export class SourceStore {
             ? clampConfidenceThreshold(item.confidenceThresholdOverride)
             : undefined
 
+        /** 旧记录不含平台标识时继续交给 Orca。 */
         const record: SourceRecord = {
           sourceKey,
           chatType,
@@ -259,6 +260,7 @@ export class SourceStore {
             typeof item.senderOpenDingTalkId === 'string' ? item.senderOpenDingTalkId : '',
           ...(parsedSenderUserId !== undefined ? { senderUserId: parsedSenderUserId } : {}),
           senderName: typeof item.senderName === 'string' ? item.senderName : '未知发送人',
+          ...(item.platform === 'workbuddy' ? { platform: 'workbuddy' as const } : {}),
           ...(parsedBotOverride !== undefined ? { botNameOverride: parsedBotOverride } : {}),
           ...(parsedReplyOverride !== undefined ? { replyModeOverride: parsedReplyOverride } : {}),
           ...(parsedConfidenceOverride !== undefined
@@ -691,6 +693,10 @@ export class SourceStore {
   updateSourceConfig(patch: SourceConfigPatch): SourceRecord | null {
     const source = this.sources.get(patch.sourceKey)
     if (!source) return null
+
+    if (patch.platform === 'workbuddy') source.platform = patch.platform
+    else if (patch.platform === 'orca') delete source.platform
+    else if (patch.platform !== undefined) throw Error('不支持的处理平台')
 
     if (patch.botNameOverride !== undefined) {
       const nextBot = typeof patch.botNameOverride === 'string' ? patch.botNameOverride.trim() : ''
