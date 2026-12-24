@@ -788,7 +788,8 @@ export async function deliverMessageToOrcaBot(params: {
 }): Promise<BotDeliveryResult> {
   const runner = params.execRunner ?? defaultExecFileRunner
   const now = params.now ?? Date.now()
-  const title = `钉钉·${params.message.chatName || params.message.senderName}`.slice(0, 80)
+  const chatLabel = (params.message.chatName || params.message.senderName || '会话').trim()
+  const title = `${chatLabel.slice(0, 77)}·钉钉`
   const basePrompt = buildBotHandoffPrompt(
     params.message,
     params.tokenContext,

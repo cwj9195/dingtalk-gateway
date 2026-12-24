@@ -329,7 +329,7 @@ describe('会话映射、--body-file 临时文件清理与失效自动轮转', (
             result: {
               chats: [
                 { id: 'chat-home', title: 'Home', home: true, closed: false, lastActivityAt: 10 },
-                { id: 'chat-new-001', title: '钉钉·测试项目群', home: false, closed: false, lastActivityAt: 20 }
+                { id: 'chat-new-001', title: '测试项目群·钉钉', home: false, closed: false, lastActivityAt: 20 }
               ]
             }
           }),
@@ -3220,21 +3220,21 @@ describe('专项回归：端到端分段耗时统计、过长会话自动滚动�
           chats: [
             {
               id: 'chat-old',
-              title: "your owner's agent: 钉钉·张三",
+              title: "your owner's agent: 张三·钉钉",
               home: false,
               closed: false,
               lastActivityAt: 100
             },
             {
               id: 'chat-new-2',
-              title: "your owner's agent: 钉钉·张三",
+              title: "your owner's agent: 张三·钉钉",
               home: false,
               closed: false,
               lastActivityAt: 300
             },
             {
               id: 'chat-new-1',
-              title: "your owner's agent: 钉钉·张三",
+              title: "your owner's agent: 张三·钉钉",
               home: false,
               closed: false,
               lastActivityAt: 200
@@ -3242,7 +3242,7 @@ describe('专项回归：端到端分段耗时统计、过长会话自动滚动�
           ]
         }
       }),
-      '钉钉·张三',
+      '张三·钉钉',
       'chat-new-2'
     )
     assert.equal(picked, 'chat-new-1')

@@ -80,7 +80,7 @@ const ACTIVE_BRIDGE_SNAPSHOT: GatewaySnapshot = {
       conversationId: 'cid_project_group',
       botName: '钉钉对外助理',
       chatId: 'chat-001',
-      title: '钉钉·研发项目群',
+      title: '研发项目群·钉钉',
       turnCount: 4,
       updatedAt: 1_760_000_000_000
     }
@@ -98,7 +98,7 @@ const ACTIVE_BRIDGE_SNAPSHOT: GatewaySnapshot = {
         conversationId: 'cid_project_group',
         botName: '钉钉对外助理',
         chatId: 'chat-001',
-        title: '钉钉·研发项目群',
+        title: '研发项目群·钉钉',
         turnCount: 4,
         updatedAt: 1_760_000_000_000
       },
