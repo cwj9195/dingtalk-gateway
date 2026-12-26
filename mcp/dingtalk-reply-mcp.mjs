@@ -20,7 +20,7 @@ const LOOPBACK_RETRY_DELAYS_MS = [150, 300]
 /** 支持的 MCP 协议版本默认值。 */
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05'
 
-/** 仅暴露给绑定 Bot 的 2 个受控工具定义（绝不暴露任意会话发送或 dws 执行能力）。 */
+/** 仅暴露给绑定 Bot 的 3 个受控工具定义（绝不暴露任意未记录会话发送或 dws 执行能力）。 */
 const TOOLS = [
   {
     name: 'dingtalk_submit_reply',
@@ -67,6 +67,38 @@ const TOOLS = [
         reason: {
           type: 'string',
           description: '不回复该消息的原因说明。'
+        }
+      }
+    }
+  },
+  {
+    name: 'dingtalk_send_proactive_reply',
+    description:
+      '在主人明确授权后，向网关已记录/已授权的钉钉会话主动发信或补发历史消息（支持按 conversationId 或联系人/群名精确匹配；网关自动执行目标唯一性校验、出站安全护栏、限流与审计记录）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['text'],
+      properties: {
+        conversationId: {
+          type: 'string',
+          description: '目标钉钉会话 ID（优先精确匹配；与 targetName 至少提供一个）。'
+        },
+        targetName: {
+          type: 'string',
+          description: '目标联系人或群聊名称（如「陈郅皓」，仅精确匹配网关已记录会话；同名冲突时将报错要求提供 conversationId）。'
+        },
+        text: {
+          type: 'string',
+          description: '拟发送给钉钉用户的正文（不得包含本机路径、内网地址或密钥，上限 10000 字）。'
+        },
+        reason: {
+          type: 'string',
+          description: '可选的主人授权说明或补发原因，写入网关审计日志便于追溯。'
+        },
+        quoteMessageId: {
+          type: 'string',
+          description: '可选的该会话内历史消息 ID，用于引用回复。'
         }
       }
     }
@@ -287,6 +319,42 @@ async function handleToolCall(name, args) {
     }
   }
 
+  if (name === 'dingtalk_send_proactive_reply') {
+    const conversationId = typeof args.conversationId === 'string' ? args.conversationId.trim() : ''
+    const targetName = typeof args.targetName === 'string' ? args.targetName.trim() : ''
+    const text = typeof args.text === 'string' ? args.text : ''
+    const reason = typeof args.reason === 'string' ? args.reason.trim() : undefined
+    const quoteMessageId = typeof args.quoteMessageId === 'string' ? args.quoteMessageId.trim() : undefined
+
+    if (!text.trim() || (!conversationId && !targetName)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              error: 'invalid_params',
+              message: 'text 为必填非空字符串，且 conversationId 与 targetName 至少提供一个'
+            })
+          }
+        ]
+      }
+    }
+
+    const result = await callLoopback('/v1/reply/proactive', {
+      ...(conversationId ? { conversationId } : {}),
+      ...(targetName ? { targetName } : {}),
+      text,
+      ...(reason ? { reason } : {}),
+      ...(quoteMessageId ? { quoteMessageId } : {})
+    })
+    return {
+      isError: !result.ok,
+      content: [{ type: 'text', text: JSON.stringify(result.data) }]
+    }
+  }
+
   return {
     isError: true,
     content: [
@@ -295,7 +363,7 @@ async function handleToolCall(name, args) {
         text: JSON.stringify({
           ok: false,
           error: 'unknown_tool',
-          message: `未知工具：${name}（本 MCP 仅暴露 dingtalk_submit_reply 与 dingtalk_skip_reply）`
+          message: `未知工具：${name}（本 MCP 仅暴露 dingtalk_submit_reply、dingtalk_skip_reply 与 dingtalk_send_proactive_reply）`
         })
       }
     ]

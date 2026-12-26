@@ -24,10 +24,11 @@ export function parseRule(input: unknown): RoutingBinding {
   /** 所有字段先校验再组装，不直接合并客户端对象。 */
   const data = input as Record<string, unknown>
   /** 未填写名称时可使用自动生成的稳定 ID。 */
-  const { id, name, enabled, botName, matchType, replyMode, writeMode, confidenceThreshold, priority = 0 } = data
+  const { id, name, enabled, botName, botId, matchType, replyMode, writeMode, confidenceThreshold, priority = 0 } = data
   if (typeof id !== 'string' || id.length > 128 || typeof enabled !== 'boolean') throw new Error('规则标识或启用状态无效')
   if (name !== undefined && (typeof name !== 'string' || name.length > 60)) throw new Error('规则名称最多 60 字')
   if (typeof botName !== 'string' || !botName.trim() || botName.length > 256) throw new Error('请选择助理')
+  if (botId !== undefined && (typeof botId !== 'string' || botId.length > 128)) throw new Error('助理 ID 无效')
   if (matchType !== 'sender' && matchType !== 'group' && matchType !== 'at_me' && matchType !== 'direct') throw new Error('匹配类型无效')
   if (replyMode !== 'draft_only' && replyMode !== 'notify_only' && replyMode !== 'confidence_threshold' && replyMode !== 'auto_reply') throw new Error('回复方式无效')
   if (writeMode !== 'auto_bot' && writeMode !== 'dws_user' && writeMode !== 'user' && writeMode !== 'stream_webhook' && writeMode !== 'dws_bot') throw new Error('发送通道无效')
@@ -36,8 +37,9 @@ export function parseRule(input: unknown): RoutingBinding {
   /** 指定发送人必须有实际限制。 */
   const allowedSenders = conditions(data.allowedSenders)
   if (matchType === 'sender' && !allowedSenders.length) throw new Error('请填写至少一位发送人')
+  const trimmedBotId = typeof botId === 'string' && botId.trim() ? botId.trim() : undefined
   return { id: id.trim() || 'bind-' + randomBytes(8).toString('hex'), ...(name?.trim() ? { name: name.trim() } : {}),
-    priority, enabled, botName: botName.trim(), matchType, replyMode, writeMode, confidenceThreshold,
+    priority, enabled, botName: botName.trim(), ...(trimmedBotId ? { botId: trimmedBotId } : {}), matchType, replyMode, writeMode, confidenceThreshold,
     allowedSenders, allowedConversations: conditions(data.allowedConversations) }
 }
 

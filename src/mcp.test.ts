@@ -1,7 +1,7 @@
 /**
  * 单 Bot 隔离 MCP Server（`mcp/dingtalk-reply-mcp.mjs`）stdio JSON-RPC 2.0 契约测试。
  * 启动真实 Node 子进程并通过隔离的 DINGTALK_GATEWAY_RUNTIME_FILE 连接本地测试回环网关，
- * 验证仅暴露 2 个工具、submit/skip 正常往返、防重放拒绝与缺失 runtime.json 的清晰报错。
+ * 验证仅暴露 3 个受控工具、submit/skip/proactive 正常往返、防重放拒绝与缺失 runtime.json 的清晰报错。
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
@@ -87,7 +87,7 @@ function spawnMcpClient(runtimeFilePath: string): {
 }
 
 describe('mcp/dingtalk-reply-mcp.mjs stdio JSON-RPC 契约', () => {
-  test('仅暴露 dingtalk_submit_reply 与 dingtalk_skip_reply，且完整透传回环鉴权与防重放', async () => {
+  test('仅暴露 dingtalk_submit_reply、dingtalk_skip_reply 与 dingtalk_send_proactive_reply，且完整透传回环鉴权与防重放', async () => {
     const runtimeFile = join(tmpdir(), `mcp-contract-${process.pid}-${Date.now()}-runtime.json`)
     const tokenStore = new ReplyTokenStore()
     const token1 = tokenStore.issue({
@@ -154,7 +154,18 @@ describe('mcp/dingtalk-reply-mcp.mjs stdio JSON-RPC 契约', () => {
               reason: payload.reason
             }
           }
-        }
+        },
+        onProactiveReply: async (payload) => ({
+          status: 200,
+          body: {
+            ok: true,
+            status: 'sent',
+            conversationId: payload.conversationId ?? 'cid_by_name',
+            targetName: payload.targetName,
+            text: payload.text,
+            reason: payload.reason
+          }
+        })
       }
     })
 
@@ -170,12 +181,12 @@ describe('mcp/dingtalk-reply-mcp.mjs stdio JSON-RPC 契约', () => {
       assert.equal(JSON.parse(readFileSync(resolve('orca-plugin.json'), 'utf8')).version, GATEWAY_VERSION)
       assert.equal(initResult.serverInfo.name, 'dingtalk-gateway')
 
-      // 2) tools/list 严格仅包含 2 个工具
+      // 2) tools/list 严格仅包含 3 个受控工具
       const listRes = await client.call('tools/list')
       const tools = (listRes.result as { tools: Array<{ name: string }> }).tools
       assert.deepEqual(
         tools.map((t) => t.name),
-        ['dingtalk_submit_reply', 'dingtalk_skip_reply']
+        ['dingtalk_submit_reply', 'dingtalk_skip_reply', 'dingtalk_send_proactive_reply']
       )
 
       // 3) dingtalk_submit_reply 首次调用成功
@@ -229,6 +240,31 @@ describe('mcp/dingtalk-reply-mcp.mjs stdio JSON-RPC 契约', () => {
       const skipBody = JSON.parse(skipResult.content[0].text) as Record<string, unknown>
       assert.equal(skipBody.status, 'skipped')
       assert.equal(skipBody.conversationId, 'cid_mcp_2')
+
+      // 5.1) dingtalk_send_proactive_reply 缺少目标标识时报错
+      const badProactiveRes = await client.call('tools/call', {
+        name: 'dingtalk_send_proactive_reply',
+        arguments: { text: '缺少目标' }
+      })
+      const badProactive = badProactiveRes.result as { isError: boolean; content: Array<{ text: string }> }
+      assert.equal(badProactive.isError, true)
+      assert.ok(badProactive.content[0].text.includes('invalid_params'))
+
+      // 5.2) dingtalk_send_proactive_reply 正常透传回环
+      const proactiveRes = await client.call('tools/call', {
+        name: 'dingtalk_send_proactive_reply',
+        arguments: {
+          targetName: '陈郅皓',
+          text: '主人授权补发：网点管理 OSS 使用的是 base 服务。',
+          reason: '主人明确授权补发历史消息'
+        }
+      })
+      const proactiveResult = proactiveRes.result as { isError: boolean; content: Array<{ text: string }> }
+      assert.equal(proactiveResult.isError, false)
+      const proactiveBody = JSON.parse(proactiveResult.content[0].text) as Record<string, unknown>
+      assert.equal(proactiveBody.ok, true)
+      assert.equal(proactiveBody.status, 'sent')
+      assert.equal(proactiveBody.targetName, '陈郅皓')
 
       // 6) 停机删除 runtime.json 后调用返回明确错误
       await server.stop()

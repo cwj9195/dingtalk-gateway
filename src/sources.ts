@@ -240,6 +240,10 @@ export class SourceStore {
           typeof item.botNameOverride === 'string' && item.botNameOverride.trim()
             ? item.botNameOverride.trim()
             : undefined
+        const parsedBotIdOverride =
+          typeof item.botIdOverride === 'string' && item.botIdOverride.trim()
+            ? item.botIdOverride.trim()
+            : undefined
         const parsedReplyOverride = normalizeReplyMode(item.replyModeOverride)
         const parsedConfidenceOverride =
           typeof item.confidenceThresholdOverride === 'number' &&
@@ -260,6 +264,7 @@ export class SourceStore {
           ...(parsedSenderUserId !== undefined ? { senderUserId: parsedSenderUserId } : {}),
           senderName: typeof item.senderName === 'string' ? item.senderName : '未知发送人',
           ...(parsedBotOverride !== undefined ? { botNameOverride: parsedBotOverride } : {}),
+          ...(parsedBotIdOverride !== undefined ? { botIdOverride: parsedBotIdOverride } : {}),
           ...(parsedReplyOverride !== undefined ? { replyModeOverride: parsedReplyOverride } : {}),
           ...(parsedConfidenceOverride !== undefined
             ? { confidenceThresholdOverride: parsedConfidenceOverride }
@@ -271,6 +276,9 @@ export class SourceStore {
                     ? item.session.conversationId
                     : conversationId,
                 botName: typeof item.session.botName === 'string' ? item.session.botName : '',
+                ...(typeof item.session.botId === 'string' && item.session.botId.trim()
+                  ? { botId: item.session.botId.trim() }
+                  : {}),
                 chatId: item.session.chatId,
                 title: typeof item.session.title === 'string' ? item.session.title : '',
                 turnCount:
@@ -699,9 +707,19 @@ export class SourceStore {
         source.botNameOverride = nextBot
       } else {
         delete source.botNameOverride
+        delete source.botIdOverride
       }
       if (nextBot !== prevBot && source.session && nextBot && source.session.botName !== nextBot) {
         source.session = null
+      }
+    }
+
+    if (patch.botIdOverride !== undefined) {
+      const nextBotId = typeof patch.botIdOverride === 'string' ? patch.botIdOverride.trim() : ''
+      if (nextBotId && source.botNameOverride) {
+        source.botIdOverride = nextBotId
+      } else {
+        delete source.botIdOverride
       }
     }
 
@@ -727,6 +745,54 @@ export class SourceStore {
 
     this.save()
     return cloneSource(source)
+  }
+
+  /**
+   * 按最新 Orca Bot 发现结果批量同步各来源的 `botNameOverride` / `botIdOverride` 及会话映射中的 Bot 名称与 ID。
+   * 仅在存在实际变更时写盘。
+   *
+   * @param resolveTarget 根据当前名称与可选 ID 解析最新 Bot 身份的回调。
+   * @returns 发生变更的来源数量。
+   */
+  syncBotIdentities(
+    resolveTarget: (
+      botName: string,
+      botId?: string
+    ) => { readonly botName: string; readonly botId?: string; readonly nameChanged: boolean; readonly idChanged: boolean }
+  ): number {
+    let changedCount = 0
+    for (const source of this.sources.values()) {
+      let sourceChanged = false
+      if (source.botNameOverride) {
+        const res = resolveTarget(source.botNameOverride, source.botIdOverride)
+        if (res.nameChanged && res.botName) {
+          source.botNameOverride = res.botName
+          sourceChanged = true
+        }
+        if (res.idChanged && res.botId) {
+          source.botIdOverride = res.botId
+          sourceChanged = true
+        }
+      }
+      if (source.session && source.session.botName) {
+        const res = resolveTarget(source.session.botName, source.session.botId)
+        if (res.nameChanged && res.botName) {
+          source.session = { ...source.session, botName: res.botName }
+          sourceChanged = true
+        }
+        if (res.idChanged && res.botId) {
+          source.session = { ...source.session, botId: res.botId }
+          sourceChanged = true
+        }
+      }
+      if (sourceChanged) {
+        changedCount += 1
+      }
+    }
+    if (changedCount > 0) {
+      this.save()
+    }
+    return changedCount
   }
 
   /**

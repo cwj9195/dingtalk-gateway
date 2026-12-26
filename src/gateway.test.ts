@@ -52,9 +52,12 @@ import {
   createBotDeliveryRunner,
   deliverMessageToOrcaBot,
   extractChatIdFromBotChats,
+  isBotNotFoundError,
   isElectronHelperNodePath,
   matchRoutingBinding,
+  parseOrcaBotListOutput,
   parseOrcaBotToolsOutput,
+  resolveOrcaBotTarget,
   resolveOrcaCliBin,
   resolveRealNodePath
 } from './routing'
@@ -4117,5 +4120,395 @@ describe('专项回归：安全中心、质量与知识库、数据概览、消�
     assert.ok(html.includes('https://github.com/cwj9195/dingtalk-gateway'), '中控台应展示 GitHub 仓库与 Star 入口')
     assert.ok(!html.includes('id="kbNav"') && !html.includes('id="cannedNav"') && !html.includes('id="reviewNav"'), '左侧导航应移除知识库、快捷回复与重复的待审核一级菜单')
     assert.ok(html.includes('id="statusEmergencyBtn"'), '全局状态栏应提供统一的紧急停止控制')
+  })
+})
+
+describe('专项回归：Bot 不可变 ID 绑定、改名自动同步与投递失败实时自愈', () => {
+  test('parseOrcaBotListOutput 保留不可变 id，resolveOrcaBotTarget 按 botId → botName → MCP 兜底解析', () => {
+    const bots = parseOrcaBotListOutput(
+      JSON.stringify({
+        ok: true,
+        result: {
+          bots: [
+            { id: 'bot-id-1', name: '保镖', agent: 'antigravity', paused: false, specialty: '' },
+            {
+              id: 'bot-id-2',
+              name: '钉钉会话助理',
+              agent: 'antigravity',
+              paused: false,
+              specialty: '外部会话'
+            }
+          ]
+        }
+      })
+    )
+    assert.equal(bots.length, 2)
+    assert.equal(bots[1]?.id, 'bot-id-2')
+
+    // 1) 优先按不可变 botId 同步改名后的最新名称
+    const byId = resolveOrcaBotTarget({
+      configuredName: '钉钉对外助理',
+      configuredId: 'bot-id-2',
+      bots,
+      allowMcpFallback: false
+    })
+    assert.equal(byId.botName, '钉钉会话助理')
+    assert.equal(byId.botId, 'bot-id-2')
+    assert.equal(byId.nameChanged, true)
+    assert.equal(byId.matchedBy, 'bot_id')
+
+    // 2) 旧配置无 botId 时按名称命中并首次回填 botId
+    const byName = resolveOrcaBotTarget({
+      configuredName: '钉钉会话助理',
+      bots,
+      allowMcpFallback: false
+    })
+    assert.equal(byName.botName, '钉钉会话助理')
+    assert.equal(byName.botId, 'bot-id-2')
+    assert.equal(byName.nameChanged, false)
+    assert.equal(byName.idChanged, true)
+    assert.equal(byName.matchedBy, 'bot_name')
+
+    // 3) 名称找不到且无 botId 时，仅在 allowMcpFallback=true 时用已挂载 MCP 的 Bot 兜底
+    const mcpStatus = {
+      保镖: { botName: '保镖', mounted: false, checkedAt: 1 },
+      钉钉会话助理: { botName: '钉钉会话助理', mounted: true, checkedAt: 1 }
+    }
+    const byMcp = resolveOrcaBotTarget({
+      configuredName: '钉钉对外助理',
+      bots,
+      botMcpStatus: mcpStatus,
+      allowMcpFallback: true
+    })
+    assert.equal(byMcp.botName, '钉钉会话助理')
+    assert.equal(byMcp.botId, 'bot-id-2')
+    assert.equal(byMcp.nameChanged, true)
+    assert.equal(byMcp.idChanged, true)
+    assert.equal(byMcp.matchedBy, 'mcp_fallback')
+
+    const noFallback = resolveOrcaBotTarget({
+      configuredName: '不存在的助理',
+      bots,
+      botMcpStatus: mcpStatus,
+      allowMcpFallback: false
+    })
+    assert.equal(noFallback.botName, '不存在的助理')
+    assert.equal(noFallback.matchedBy, 'unchanged')
+
+    assert.equal(
+      isBotNotFoundError('error: runtime_error: There is no bot named 钉钉对外助理 on this computer'),
+      true
+    )
+    assert.equal(isBotNotFoundError('network timeout'), false)
+  })
+
+  test('旧配置 Bot 改名时自动 MCP 兜底并回填 botId，二次改名投递失败时实时刷新按 botId 自愈重试', async () => {
+    let currentBotName = '钉钉会话助理'
+    let mcpMountedForCurrent = true
+    const sendTargets: string[] = []
+    const now = 1_798_200_000_000
+
+    setGatewayRuntimeAdapter({
+      enableLoopbackServer: true,
+      loopbackPort: 0,
+      persistRuntimeFile: false,
+      persistSourcesFile: false,
+      now: () => now,
+      resolveOrcaCliBin: () => '/usr/local/bin/orca',
+      resolveDwsBin: () => '/usr/local/bin/dws',
+      execRunner: async (_bin, args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                bots: [
+                  { id: 'uuid-other', name: '其他助理', agent: 'antigravity', paused: false, specialty: '' },
+                  {
+                    id: 'uuid-dingtalk',
+                    name: currentBotName,
+                    agent: 'antigravity',
+                    paused: false,
+                    specialty: '钉钉外部会话'
+                  }
+                ]
+              }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'tools') {
+          const targetIdx = args.indexOf('--bot')
+          const target = targetIdx >= 0 ? args[targetIdx + 1] : ''
+          const own =
+            target === currentBotName && mcpMountedForCurrent
+              ? [{ name: 'dingtalk-gateway', status: 'connected' }]
+              : []
+          return { stdout: JSON.stringify({ ok: true, result: { own } }), stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'terminal' && args[1] === 'create') {
+          return { stdout: JSON.stringify({ ok: true, result: { handle: 'term_test_1' } }), stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          const toIdx = args.indexOf('--to')
+          const toVal = toIdx >= 0 ? args[toIdx + 1] : ''
+          sendTargets.push(toVal)
+          if (toVal !== `bot:${currentBotName}`) {
+            return {
+              stdout: '',
+              stderr: `error: runtime_error: There is no bot named ${toVal.replace(/^bot:/, '')} on this computer`,
+              exitCode: 1
+            }
+          }
+          return {
+            stdout: JSON.stringify({ ok: true, result: { chatId: 'chat-sync-1' } }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '{}', stderr: '', exitCode: 0 }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        listeningEnabled: false,
+        autoReplyMasterSwitch: false,
+        defaultBotName: '钉钉对外助理'
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const runtime = getActiveGatewayRuntime()
+      assert.ok(runtime, 'runtime 应已激活')
+      // 等待启动异步发现完成
+      await new Promise((r) => setTimeout(r, 40))
+
+      // 1) 启动发现后，旧默认名「钉钉对外助理」自动经 MCP 兜底同步为「钉钉会话助理」并回填不可变 botId
+      const snap1 = runtime!.getSnapshot()
+      assert.equal(snap1.settings.defaultBotName, '钉钉会话助理')
+      assert.equal(snap1.settings.defaultBotId, 'uuid-dingtalk')
+
+      // 2) 模拟该 Bot 再次改名为「钉钉客服专员」（且即使不依赖 MCP 兜底，也能凭不可变 botId 精准追随）
+      currentBotName = '钉钉客服专员'
+      mcpMountedForCurrent = false
+      const port = runtime!.getLoopbackPort()
+      const authToken = runtime!.getLoopbackAuthToken()
+      assert.ok(port && authToken, '回环服务端口与 authToken 应就绪')
+      const simRes = await fetch(`http://127.0.0.1:${port}/api/test/simulate-inbound`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`
+        },
+        body: JSON.stringify({
+          conversationId: 'cid-rename-test',
+          eventType: 'direct',
+          senderName: '陈郅皓',
+          senderOpenDingTalkId: 'staff-rename-1',
+          text: '测试改名后自动恢复投递'
+        })
+      })
+      assert.equal(simRes.status, 200)
+      const simJson = (await simRes.json()) as {
+        ok: boolean
+        delivered?: boolean
+        botName?: string
+      }
+      assert.equal(simJson.ok, true)
+      assert.equal(simJson.delivered, true, '投递遇 Bot 不存在后应自动刷新同步并重试成功')
+      assert.equal(simJson.botName, '钉钉客服专员')
+      assert.deepEqual(sendTargets, ['bot:钉钉会话助理', 'bot:钉钉客服专员'])
+      assert.equal(runtime!.getSnapshot().settings.defaultBotName, '钉钉客服专员')
+      assert.equal(runtime!.getSnapshot().settings.defaultBotId, 'uuid-dingtalk')
+
+      // 3) 手动切换默认助理时应同步更新 defaultBotId，不被旧 botId 覆盖回去
+      await worker.request('gateway.updateSettings', { defaultBotName: '其他助理' })
+      const snapAfterSwitch = runtime!.getSnapshot()
+      assert.equal(snapAfterSwitch.settings.defaultBotName, '其他助理')
+      assert.equal(snapAfterSwitch.settings.defaultBotId, 'uuid-other')
+    } finally {
+      await worker.deactivate()
+      resetGatewayRuntimeAdapter()
+    }
+  })
+
+  test('MCP 受控主动发信（/v1/reply/proactive）：仅限已记录唯一目标、复用护栏/限流/紧急停止与审计记录', async () => {
+    const dwsSendCalls: string[][] = []
+    let now = 1_798_210_000_000
+
+    setGatewayRuntimeAdapter({
+      enableLoopbackServer: true,
+      loopbackPort: 0,
+      persistRuntimeFile: false,
+      persistSourcesFile: false,
+      now: () => now,
+      resolveOrcaCliBin: () => '/usr/local/bin/orca',
+      resolveDwsBin: () => '/usr/local/bin/dws',
+      execRunner: async (_bin, args) => {
+        if (args[0] === 'chat' && args[1] === 'message') {
+          dwsSendCalls.push(args)
+          return {
+            stdout: JSON.stringify({ result: { openMessageId: `msg-proactive-${dwsSendCalls.length}` } }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { bots: [{ id: 'uuid-ding', name: '钉钉会话助理', agent: 'antigravity', paused: false, specialty: '' }] }
+            }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'tools') {
+          return { stdout: JSON.stringify({ ok: true, result: { own: [{ name: 'dingtalk-gateway', status: 'connected' }] } }), stderr: '', exitCode: 0 }
+        }
+        return { stdout: '{}', stderr: '', exitCode: 0 }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        listeningEnabled: false,
+        autoReplyMasterSwitch: false,
+        defaultBotName: '钉钉会话助理',
+        rateLimitMaxPerMinute: 2,
+        writePrimaryMode: 'dws_user'
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const runtime = getActiveGatewayRuntime()
+      assert.ok(runtime)
+      const port = runtime!.getLoopbackPort()
+      const authToken = runtime!.getLoopbackAuthToken()
+      assert.ok(port && authToken)
+
+      // 通过内部 SourceStore 写入 3 条已记录会话（其中 2 条同名用于验证歧义拦截）
+      const store = (runtime as unknown as { sourceStore: SourceStore }).sourceStore
+      store.recordInbound({
+        chatType: 'direct',
+        eventType: 'direct',
+        conversationId: 'cid-czh-1',
+        chatName: '陈郅皓',
+        messageId: 'msg-czh-1',
+        senderOpenDingTalkId: 'staff-czh-1',
+        senderName: '陈郅皓',
+        text: '现在网点管理的oss使用的base服务的吗？',
+        receivedAt: now - 5000
+      })
+      store.recordInbound({
+        chatType: 'direct',
+        eventType: 'direct',
+        conversationId: 'cid-dup-1',
+        chatName: '同名同事',
+        messageId: 'msg-dup-1',
+        senderOpenDingTalkId: 'staff-dup-1',
+        senderName: '同名同事',
+        text: '测试1',
+        receivedAt: now - 4000
+      })
+      store.recordInbound({
+        chatType: 'direct',
+        eventType: 'direct',
+        conversationId: 'cid-dup-2',
+        chatName: '同名同事',
+        messageId: 'msg-dup-2',
+        senderOpenDingTalkId: 'staff-dup-2',
+        senderName: '同名同事',
+        text: '测试2',
+        receivedAt: now - 3000
+      })
+
+      const callProactive = async (body: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${port}/v1/reply/proactive`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`
+          },
+          body: JSON.stringify(body)
+        })
+        return { status: res.status, json: (await res.json()) as Record<string, unknown> }
+      }
+
+      // 1) 未记录目标 -> 404 target_not_found
+      const notFound = await callProactive({ targetName: '陌生人', text: '你好' })
+      assert.equal(notFound.status, 404)
+      assert.equal(notFound.json.error, 'target_not_found')
+
+      // 2) 同名多会话 -> 409 ambiguous_target，返回候选列表不乱发
+      const ambiguous = await callProactive({ targetName: '同名同事', text: '你好' })
+      assert.equal(ambiguous.status, 409)
+      assert.equal(ambiguous.json.error, 'ambiguous_target')
+      assert.equal((ambiguous.json.candidates as unknown[]).length, 2)
+      assert.equal(dwsSendCalls.length, 0)
+
+      // 3) 命中出站安全护栏（本机路径）-> 403 guardrail_blocked，不外发
+      const blocked = await callProactive({
+        targetName: '陈郅皓',
+        text: '请看 /Users/amoy/secret/key.pem'
+      })
+      assert.equal(blocked.status, 403)
+      assert.equal(blocked.json.error, 'guardrail_blocked')
+      assert.equal(dwsSendCalls.length, 0)
+
+      // 4) 按唯一联系人名称主动发信成功，写入 manualReplies 与 outbound_sent 审计
+      const sent1 = await callProactive({
+        targetName: '陈郅皓',
+        text: '网点管理 OSS 是按 base 服务方式走的。',
+        reason: '主人明确授权补发历史消息',
+        quoteMessageId: 'msg-czh-1'
+      })
+      assert.equal(sent1.status, 200)
+      assert.equal(sent1.json.ok, true)
+      assert.equal(sent1.json.conversationId, 'cid-czh-1')
+      assert.equal(sent1.json.deliveredBy, 'dws_user')
+      assert.equal(dwsSendCalls.length, 1)
+
+      const snapAfterSent = runtime!.getSnapshot()
+      const czhSource = snapAfterSent.sources.find((s) => s.conversationId === 'cid-czh-1')
+      assert.equal(czhSource?.messages.at(-1)?.manualReplies?.length, 1)
+      assert.ok(
+        snapAfterSent.auditLogs.some(
+          (l) => l.action === 'outbound_sent' && l.summary.includes('受控主动发信已发送') && l.summary.includes('主人明确授权补发历史消息')
+        )
+      )
+
+      // 5) 按 conversationId 发第 2 条成功，第 3 条命中单会话每分钟限流（上限 2）
+      const sent2 = await callProactive({
+        conversationId: 'cid-czh-1',
+        text: '补充说明：如还有问题随时说。'
+      })
+      assert.equal(sent2.status, 200)
+      const rateLimited = await callProactive({
+        conversationId: 'cid-czh-1',
+        text: '第 3 条触发限流'
+      })
+      assert.equal(rateLimited.status, 429)
+      assert.equal(rateLimited.json.error, 'rate_limited')
+      assert.equal(dwsSendCalls.length, 2)
+
+      // 6) 开启紧急停止 -> 403 emergency_stop
+      await worker.request('gateway.toggleEmergencyStop', { enabled: true })
+      now += 61_000
+      const stopped = await callProactive({
+        conversationId: 'cid-czh-1',
+        text: '紧急停止后禁止发送'
+      })
+      assert.equal(stopped.status, 403)
+      assert.equal(stopped.json.error, 'emergency_stop')
+      assert.equal(dwsSendCalls.length, 2)
+    } finally {
+      await worker.deactivate()
+      resetGatewayRuntimeAdapter()
+    }
   })
 })

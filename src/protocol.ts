@@ -517,6 +517,8 @@ export interface GatewaySettings {
   defaultConfidenceThreshold: number
   /** 全局默认交接的 Orca Bot 名称（默认「钉钉对外助理」）。 */
   defaultBotName: string
+  /** 全局默认交接的 Orca Bot 不可变 ID（持久化在 orca.storage 键 `gateway.defaultBotId`，用于 Bot 改名后自动同步最新名称）。 */
+  defaultBotId?: string
   /** 默认出站写入主模式（默认 dws_user；高级模式 bot_first）。 */
   writePrimaryMode: WritePrimaryMode
   /** bot_first / auto_bot 模式下是否允许降级为用户身份发信（默认 false）。 */
@@ -569,6 +571,8 @@ export interface RoutingBinding {
   enabled: boolean
   /** 目标 Orca Bot 名称（如「钉钉对外助理」）。 */
   botName: string
+  /** 目标 Orca Bot 不可变 ID（首次命中时自动回填，用于在 Bot 改名后自动同步最新名称）。 */
+  botId?: string
   /** 匹配类型：单聊 / 群内 @我 / 群聊 / 指定发送人。 */
   matchType: BindingMatchType
   /** 可选会话 ID 白名单（群 openConversationId 或单聊 conversationId）。 */
@@ -589,6 +593,8 @@ export interface SessionMapping {
   conversationId: string
   /** 绑定的 Orca Bot 名称。 */
   botName: string
+  /** 绑定的 Orca Bot 不可变 ID（用于 Bot 改名后继续复用同一会话）。 */
+  botId?: string
   /** 对应的 Orca Bot Chat ID。 */
   chatId: string
   /** 会话标题。 */
@@ -744,6 +750,8 @@ export interface SourceRecord {
   senderName: string
   /** 按来源覆盖绑定的 Orca Bot 名称（为空时回退全局 defaultBotName）。 */
   botNameOverride?: string
+  /** 按来源覆盖绑定的 Orca Bot 不可变 ID（用于 Bot 改名后自动同步最新名称）。 */
+  botIdOverride?: string
   /** 按来源覆盖的回复模式（为空时回退默认 confidence_threshold）。 */
   replyModeOverride?: ReplyMode
   /** 按来源覆盖的置信度阈值（0.4–1.0，为空时回退全局阈值）。 */
@@ -768,6 +776,8 @@ export interface SourceConfigPatch {
   sourceKey: string
   /** 覆盖绑定的 Bot 名称（传空字符串或 null 表示恢复跟随全局默认）。 */
   botNameOverride?: string | null
+  /** 覆盖绑定的 Bot 不可变 ID（传空字符串或 null 表示清空）。 */
+  botIdOverride?: string | null
   /** 覆盖的回复模式（传 null 表示恢复默认）。 */
   replyModeOverride?: ReplyMode | null
   /** 覆盖的置信度阈值 0.4–1.0（传 null 表示恢复默认）。 */
@@ -942,6 +952,8 @@ export interface DetectedDingTalkBot {
 
 /** 已检测到的本机 Orca Bot 摘要。 */
 export interface DetectedOrcaBot {
+  /** Bot 不可变唯一 ID（来自 orca bot list 或本地 bot.json）。 */
+  id?: string
   /** Bot 名称。 */
   name: string
   /** 底层 Agent 类型（如 codex / claude）。 */

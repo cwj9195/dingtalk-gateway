@@ -496,7 +496,9 @@ export function parseOrcaBotListOutput(stdout: string): DetectedOrcaBot[] {
     if (!isRecord(item)) continue
     const name = typeof item.name === 'string' ? item.name.trim() : ''
     if (!name) continue
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : undefined
     bots.push({
+      ...(id ? { id } : {}),
       name,
       agent: typeof item.agent === 'string' ? item.agent : 'unknown',
       paused: Boolean(item.paused),
@@ -504,6 +506,117 @@ export function parseOrcaBotListOutput(stdout: string): DetectedOrcaBot[] {
     })
   }
   return bots
+}
+
+/** 目标 Bot 解析与同步结果。 */
+export interface ResolvedBotTarget {
+  /** 解析后的最终 Bot 名称（供 Orca CLI `--to bot:<name>` 投递）。 */
+  readonly botName: string
+  /** 解析后的不可变 Bot ID（若本机列表包含 id）。 */
+  readonly botId?: string
+  /** 名称是否相对原配置发生变化（如 Bot 改名或 MCP 兜底恢复）。 */
+  readonly nameChanged: boolean
+  /** 不可变 ID 是否相对原配置发生首次回填或变更。 */
+  readonly idChanged: boolean
+  /** 命中来源：`bot_id` 按 ID 同步、`bot_name` 按名称命中、`mcp_fallback` 按已挂载 MCP 兜底、`unchanged` 保持原配置。 */
+  readonly matchedBy: 'bot_id' | 'bot_name' | 'mcp_fallback' | 'unchanged'
+}
+
+/**
+ * 判断 Orca CLI 投递报错是否属于“目标 Bot 名称不存在”（例如 Bot 已被改名或删除）。
+ *
+ * @param output CLI 错误或输出文本。
+ * @returns 命中 Bot 不存在特征返回 true。
+ */
+export function isBotNotFoundError(output: string): boolean {
+  const lower = output.toLowerCase()
+  return (
+    lower.includes('there is no bot named') ||
+    lower.includes('no bot named') ||
+    lower.includes('bot_not_found') ||
+    lower.includes('bot not found') ||
+    lower.includes('unknown bot')
+  )
+}
+
+/**
+ * 结合本机 Orca Bot 列表与 MCP 挂载状态解析最终目标 Bot：
+ * 1) 优先按不可变 `configuredId` 精确匹配，自动同步改名后的最新名称；
+ * 2) 其次按 `configuredName` 精确匹配，并在首次命中时回填不可变 `botId`；
+ * 3) 若未命中且允许 `allowMcpFallback`，在已挂载 `dingtalk-gateway` MCP 的 Bot 中兜底选取（优先未暂停的 Bot）；
+ * 4) 当本机 Bot 列表为空或全部未命中时保持原配置不变。
+ *
+ * @param params 原配置名称/ID、当前本机 Bot 列表、MCP 状态映射及是否允许 MCP 兜底。
+ * @returns 解析与同步结果。
+ */
+export function resolveOrcaBotTarget(params: {
+  readonly configuredName: string
+  readonly configuredId?: string
+  readonly bots: readonly DetectedOrcaBot[]
+  readonly botMcpStatus?: Readonly<Record<string, BotMcpStatus>>
+  readonly allowMcpFallback?: boolean
+}): ResolvedBotTarget {
+  const configuredName = params.configuredName.trim()
+  const configuredId = (params.configuredId ?? '').trim() || undefined
+
+  if (params.bots.length === 0) {
+    return {
+      botName: configuredName,
+      ...(configuredId ? { botId: configuredId } : {}),
+      nameChanged: false,
+      idChanged: false,
+      matchedBy: 'unchanged'
+    }
+  }
+
+  if (configuredId) {
+    const byId = params.bots.find((bot) => bot.id && bot.id === configuredId)
+    if (byId) {
+      return {
+        botName: byId.name,
+        botId: byId.id,
+        nameChanged: byId.name !== configuredName,
+        idChanged: false,
+        matchedBy: 'bot_id'
+      }
+    }
+  }
+
+  if (configuredName) {
+    const byName = params.bots.find((bot) => bot.name === configuredName)
+    if (byName) {
+      const nextId = byName.id || configuredId
+      return {
+        botName: byName.name,
+        ...(nextId ? { botId: nextId } : {}),
+        nameChanged: false,
+        idChanged: Boolean(byName.id && byName.id !== configuredId),
+        matchedBy: 'bot_name'
+      }
+    }
+  }
+
+  if (params.allowMcpFallback && params.botMcpStatus) {
+    const mountedBots = params.bots.filter((bot) => params.botMcpStatus?.[bot.name]?.mounted === true)
+    const fallback = mountedBots.find((bot) => !bot.paused) ?? mountedBots[0]
+    if (fallback) {
+      return {
+        botName: fallback.name,
+        ...(fallback.id ? { botId: fallback.id } : {}),
+        nameChanged: fallback.name !== configuredName,
+        idChanged: Boolean(fallback.id && fallback.id !== configuredId),
+        matchedBy: 'mcp_fallback'
+      }
+    }
+  }
+
+  return {
+    botName: configuredName,
+    ...(configuredId ? { botId: configuredId } : {}),
+    nameChanged: false,
+    idChanged: false,
+    matchedBy: 'unchanged'
+  }
 }
 
 /**
@@ -833,7 +946,11 @@ export async function deliverMessageToOrcaBot(params: {
 
   try {
     const sameBotSession =
-      params.existingSession && params.existingSession.botName === params.binding.botName
+      params.existingSession &&
+      ((params.binding.botId &&
+        params.existingSession.botId &&
+        params.existingSession.botId === params.binding.botId) ||
+        params.existingSession.botName === params.binding.botName)
         ? params.existingSession
         : null
     const prevTurnCount = sameBotSession
@@ -903,6 +1020,7 @@ export async function deliverMessageToOrcaBot(params: {
       ? {
           conversationId: params.message.conversationId,
           botName: params.binding.botName,
+          ...(params.binding.botId ? { botId: params.binding.botId } : {}),
           chatId: resolvedChatId,
           title,
           turnCount: nextTurnCount,

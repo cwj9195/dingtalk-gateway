@@ -46,6 +46,7 @@ import {
 import {
   LoopbackGatewayServer,
   type LoopbackActionResponse,
+  type ProactiveReplyPayload,
   type SkipReplyPayload,
   type SubmitReplyPayload
 } from './loopback-server'
@@ -123,8 +124,10 @@ import {
   defaultExecFileRunner,
   deliverMessageToOrcaBot,
   fetchLocalOrcaBots,
+  isBotNotFoundError,
   listOrcaBotChats,
   matchRoutingBinding,
+  resolveOrcaBotTarget,
   resolveOrcaCliBin,
   resolveRealNodePath,
   type RoutingTarget,
@@ -144,6 +147,7 @@ const STORAGE_KEYS = {
   decisions: 'gateway.decisions',
   decisionSeq: 'gateway.decisionSeq',
   auditLogs: 'gateway.auditLogs',
+  defaultBotId: 'gateway.defaultBotId',
   maxTurnsPerChat: 'gateway.maxTurnsPerChat',
   aiTagOnManualReply: 'gateway.aiTagOnManualReply',
   themeAccent: 'gateway.themeAccent',
@@ -409,6 +413,7 @@ function normalizeSettings(raw: Record<string, JsonValue> | null | undefined): G
   const writePrimaryMode: WritePrimaryMode =
     src.writePrimaryMode === 'bot_first' ? 'bot_first' : 'dws_user'
   const rawBotName = typeof src.defaultBotName === 'string' ? src.defaultBotName.trim() : ''
+  const rawBotId = typeof src.defaultBotId === 'string' ? src.defaultBotId.trim() : ''
 
   return {
     takeoverOnSelf: bool('takeoverOnSelf', false),
@@ -423,6 +428,7 @@ function normalizeSettings(raw: Record<string, JsonValue> | null | undefined): G
       DEFAULT_GATEWAY_SETTINGS.defaultConfidenceThreshold
     ),
     defaultBotName: rawBotName || DEFAULT_GATEWAY_SETTINGS.defaultBotName,
+    ...(rawBotId ? { defaultBotId: rawBotId } : {}),
     writePrimaryMode,
     allowUserFallback: bool('allowUserFallback', DEFAULT_GATEWAY_SETTINGS.allowUserFallback),
     decisionRelayEnabled: bool(
@@ -948,6 +954,8 @@ export class DingTalkGatewayRuntime {
           `已完成 ${mcpStatuses.length} 个 Bot 的 MCP 状态检测（已挂载 dingtalk-gateway：${mountedCount} 个）`
         )
 
+        await this.syncBoundBotsWithDiscovery()
+
         if (options.includeDingTalk !== false) {
           const dingRes = await detectLocalDingTalkBots({
             dwsBin: this.adapter.resolveDwsBin(),
@@ -1284,6 +1292,7 @@ export class DingTalkGatewayRuntime {
       handlers: {
         onSubmitReply: (payload) => this.handleLoopbackSubmitReply(payload),
         onSkipReply: (payload) => this.handleLoopbackSkipReply(payload),
+        onProactiveReply: (payload) => this.handleLoopbackProactiveReply(payload),
         onWebApiRequest: (req) => this.handleWebApiRequest(req),
         getInitialSsePayload: () => this.getWebConsoleStatePayload()
       }
@@ -1335,7 +1344,8 @@ export class DingTalkGatewayRuntime {
         rawThemeAccent,
         rawThemeMode,
         rawTransportTimeline,
-        rawAiTagOnManualReply
+        rawAiTagOnManualReply,
+        rawDefaultBotId
       ] = await Promise.all([
         this.orca.storage.get(STORAGE_KEYS.channelConfig),
         this.orca.storage.get(STORAGE_KEYS.bindings),
@@ -1352,8 +1362,13 @@ export class DingTalkGatewayRuntime {
         this.orca.storage.get(STORAGE_KEYS.themeAccent),
         this.orca.storage.get(STORAGE_KEYS.themeMode),
         this.orca.storage.get(STORAGE_KEYS.transportTimeline),
-        this.orca.storage.get(STORAGE_KEYS.aiTagOnManualReply)
+        this.orca.storage.get(STORAGE_KEYS.aiTagOnManualReply),
+        this.orca.storage.get(STORAGE_KEYS.defaultBotId)
       ])
+
+      if (typeof rawDefaultBotId === 'string' && rawDefaultBotId.trim()) {
+        this.settings.defaultBotId = rawDefaultBotId.trim()
+      }
 
       if (typeof rawMaxTurns === 'number' && Number.isFinite(rawMaxTurns)) {
         this.settings.maxTurnsPerChat = Math.round(Math.min(500, Math.max(0, rawMaxTurns)))
@@ -2401,12 +2416,23 @@ export class DingTalkGatewayRuntime {
       throw new Error('有效期应为 1 至 1440 的整数分钟')
     }
     const prevListening = this.settings.listeningEnabled
+    const prevDefaultBotName = this.settings.defaultBotName
     const sanitizedPatch: Partial<GatewaySettings> = { ...patch }
     if (sanitizedPatch.defaultConfidenceThreshold !== undefined) {
       sanitizedPatch.defaultConfidenceThreshold = clampConfidenceThreshold(
         sanitizedPatch.defaultConfidenceThreshold,
         this.settings.defaultConfidenceThreshold
       )
+    }
+    if (
+      sanitizedPatch.defaultBotName !== undefined &&
+      sanitizedPatch.defaultBotId === undefined
+    ) {
+      const nextBotName = String(sanitizedPatch.defaultBotName).trim()
+      if (nextBotName && nextBotName !== prevDefaultBotName) {
+        const matched = this.cachedOrcaBots.find((b) => b.name === nextBotName)
+        sanitizedPatch.defaultBotId = matched?.id ?? ''
+      }
     }
 
     this.settings = normalizeSettings(
@@ -2415,7 +2441,12 @@ export class DingTalkGatewayRuntime {
 
     for (const [key, value] of Object.entries(sanitizedPatch)) {
       if (value !== undefined) {
-        if (key === 'maxTurnsPerChat') {
+        if (key === 'defaultBotId') {
+          await this.orca.storage.set(
+            STORAGE_KEYS.defaultBotId,
+            this.settings.defaultBotId ?? ''
+          )
+        } else if (key === 'maxTurnsPerChat') {
           await this.orca.storage.set(STORAGE_KEYS.maxTurnsPerChat, this.settings.maxTurnsPerChat)
         } else if (key === 'aiTagOnManualReply') {
           await this.orca.storage.set(
@@ -2566,7 +2597,20 @@ export class DingTalkGatewayRuntime {
    */
   private async updateSourceConfig(patch: SourceConfigPatch) {
     const before = this.sourceStore.get(patch.sourceKey)
-    const updated = this.sourceStore.updateSourceConfig(patch)
+    const enrichedPatch: SourceConfigPatch = { ...patch }
+    if (enrichedPatch.botNameOverride !== undefined && enrichedPatch.botIdOverride === undefined) {
+      const nextBotName =
+        typeof enrichedPatch.botNameOverride === 'string'
+          ? enrichedPatch.botNameOverride.trim()
+          : ''
+      if (!nextBotName) {
+        enrichedPatch.botIdOverride = null
+      } else if (nextBotName !== (before?.botNameOverride ?? '')) {
+        const matched = this.cachedOrcaBots.find((b) => b.name === nextBotName)
+        enrichedPatch.botIdOverride = matched?.id ?? null
+      }
+    }
+    const updated = this.sourceStore.updateSourceConfig(enrichedPatch)
     if (!updated) return null
 
     if (before && updated.session === null && before.session !== null) {
@@ -2836,12 +2880,28 @@ export class DingTalkGatewayRuntime {
    */
   private async syncSettingsFromHost(): Promise<void> {
     const prevListening = this.settings.listeningEnabled
+    const prevDefaultBotName = this.settings.defaultBotName
+    const prevDefaultBotId = this.settings.defaultBotId
     const prevMaxTurns = this.settings.maxTurnsPerChat
     const prevAiTagOnManualReply = Boolean(this.settings.aiTagOnManualReply)
     const prevThemeAccent = this.settings.themeAccent
     const prevThemeMode = this.settings.themeMode
     const raw = await this.orca.settings.get()
     this.settings = normalizeSettings(raw)
+    if (typeof raw?.defaultBotId !== 'string' || !raw.defaultBotId.trim()) {
+      if (this.settings.defaultBotName !== prevDefaultBotName) {
+        const matched = this.cachedOrcaBots.find((b) => b.name === this.settings.defaultBotName)
+        if (matched?.id) {
+          this.settings.defaultBotId = matched.id
+          await this.orca.storage.set(STORAGE_KEYS.defaultBotId, matched.id)
+        } else {
+          delete this.settings.defaultBotId
+          await this.orca.storage.set(STORAGE_KEYS.defaultBotId, '')
+        }
+      } else if (prevDefaultBotId) {
+        this.settings.defaultBotId = prevDefaultBotId
+      }
+    }
     if (typeof raw?.maxTurnsPerChat !== 'number' || !Number.isFinite(raw.maxTurnsPerChat)) {
       this.settings.maxTurnsPerChat = prevMaxTurns
     }
@@ -3213,8 +3273,21 @@ export class DingTalkGatewayRuntime {
     if (typeof rule === 'string') {
       if (index < 0) throw new Error('规则已不存在')
       next.splice(index, 1)
-    } else if (index < 0) next.push(rule)
-    else next[index] = rule
+    } else {
+      const prevRule = index >= 0 ? next[index] : undefined
+      let nextBotId = rule.botId
+      if (rule.botName !== prevRule?.botName || !nextBotId) {
+        const matched = this.cachedOrcaBots.find((b) => b.name === rule.botName)
+        nextBotId = matched?.id ?? (rule.botName === prevRule?.botName ? prevRule?.botId : undefined)
+      }
+      const normalizedRule: RoutingBinding = {
+        ...rule,
+        ...(nextBotId ? { botId: nextBotId } : {})
+      }
+      if (!nextBotId) delete normalizedRule.botId
+      if (index < 0) next.push(normalizedRule)
+      else next[index] = normalizedRule
+    }
     this.changingRules = true
     try {
       await this.recordConfigBackup(
@@ -3644,6 +3717,109 @@ export class DingTalkGatewayRuntime {
   }
 
   /**
+   * 基于最新 `cachedOrcaBots` 与 `botMcpStatus` 同步全局默认助理、高级路由规则、来源覆盖与会话映射中的 Bot 名称及不可变 ID：
+   * - 优先按不可变 `botId` 追随 Bot 改名后的最新名称；
+   * - 首次按名称命中时自动回填不可变 `botId`，兼容旧配置；
+   * - 全局默认助理名称失效或缺失时，允许按已挂载 `dingtalk-gateway` MCP 的 Bot 兜底恢复。
+   */
+  private async syncBoundBotsWithDiscovery(): Promise<void> {
+    if (this.cachedOrcaBots.length === 0) return
+
+    // 1) 同步全局默认助理（允许 MCP 兜底）
+    const prevDefaultName = this.settings.defaultBotName
+    const defaultRes = resolveOrcaBotTarget({
+      configuredName: this.settings.defaultBotName,
+      configuredId: this.settings.defaultBotId,
+      bots: this.cachedOrcaBots,
+      botMcpStatus: this.botMcpStatus,
+      allowMcpFallback: true
+    })
+    if (defaultRes.idChanged && defaultRes.botId) {
+      this.settings.defaultBotId = defaultRes.botId
+      await this.orca.storage.set(STORAGE_KEYS.defaultBotId, defaultRes.botId)
+    }
+    if (defaultRes.nameChanged && defaultRes.botName) {
+      this.settings.defaultBotName = defaultRes.botName
+      await this.orca.settings.set('defaultBotName', defaultRes.botName)
+    }
+    if (defaultRes.nameChanged && defaultRes.botName) {
+      const reasonLabel =
+        defaultRes.matchedBy === 'bot_id'
+          ? '按 Bot ID 自动同步改名'
+          : '按已挂载 MCP 助理兜底同步'
+      const summary = `默认助理已自动同步为「${defaultRes.botName}」（原「${prevDefaultName}」，${reasonLabel}）`
+      this.log(summary)
+      this.recordAudit({
+        action: 'inbound_routed',
+        summary,
+        botName: defaultRes.botName
+      })
+    }
+
+    // 2) 同步高级路由规则（仅按 botId 追随改名或按名称首次回填 botId，不跨 Bot 兜底）
+    let bindingsChanged = false
+    const nextBindings = this.bindings.map((rule) => {
+      const res = resolveOrcaBotTarget({
+        configuredName: rule.botName,
+        configuredId: rule.botId,
+        bots: this.cachedOrcaBots,
+        allowMcpFallback: false
+      })
+      if (!res.nameChanged && !res.idChanged) return rule
+      bindingsChanged = true
+      if (res.nameChanged) {
+        this.log(
+          `路由规则「${rule.name || rule.id}」目标助理已按 Bot ID 同步为「${res.botName}」（原「${rule.botName}」）`
+        )
+      }
+      return {
+        ...rule,
+        botName: res.botName,
+        ...(res.botId ? { botId: res.botId } : {})
+      }
+    })
+    if (bindingsChanged) {
+      this.bindings = nextBindings
+      await this.orca.storage.set(STORAGE_KEYS.bindings, toJsonValue(this.bindings))
+    }
+
+    // 3) 同步来源覆盖与来源会话映射
+    this.sourceStore.syncBotIdentities((botName, botId) =>
+      resolveOrcaBotTarget({
+        configuredName: botName,
+        configuredId: botId,
+        bots: this.cachedOrcaBots,
+        allowMcpFallback: false
+      })
+    )
+
+    // 4) 同步内存与持久化会话映射
+    let sessionsChanged = false
+    for (const [convId, session] of this.sessions.entries()) {
+      const res = resolveOrcaBotTarget({
+        configuredName: session.botName,
+        configuredId: session.botId,
+        bots: this.cachedOrcaBots,
+        allowMcpFallback: false
+      })
+      if (res.nameChanged || res.idChanged) {
+        this.sessions.set(convId, {
+          ...session,
+          botName: res.botName,
+          ...(res.botId ? { botId: res.botId } : {})
+        })
+        sessionsChanged = true
+      }
+    }
+    if (sessionsChanged) {
+      await this.orca.storage.set(
+        STORAGE_KEYS.sessions,
+        toJsonValue(Array.from(this.sessions.values()))
+      )
+    }
+  }
+
+  /**
    * 展示生效策略，允许试算临时规则或无真实会话的事件。
    * @param source 最近会话，手动试算时为空。
    * @param target 实际参与匹配的目标。
@@ -3704,13 +3880,33 @@ export class DingTalkGatewayRuntime {
     matchedRule = matchRoutingBinding(message, this.bindings)
   ): RoutingBinding | null {
 
-    const resolvedBotName = (
+    const configuredBotName = (
       explicitBotName ||
       source?.botNameOverride ||
       matchedRule?.botName ||
       this.settings.defaultBotName ||
       ''
     ).trim()
+
+    const configuredBotId = explicitBotName
+      ? undefined
+      : source?.botNameOverride
+        ? source.botIdOverride
+        : matchedRule?.botName
+          ? matchedRule.botId
+          : this.settings.defaultBotId
+
+    const usingDefaultBot =
+      !explicitBotName && !source?.botNameOverride && !matchedRule?.botName
+
+    const resolvedTarget = resolveOrcaBotTarget({
+      configuredName: configuredBotName,
+      configuredId: configuredBotId,
+      bots: this.cachedOrcaBots,
+      botMcpStatus: this.botMcpStatus,
+      allowMcpFallback: usingDefaultBot
+    })
+    const resolvedBotName = resolvedTarget.botName.trim()
 
     if (!resolvedBotName) return null
 
@@ -3742,6 +3938,7 @@ export class DingTalkGatewayRuntime {
           : matchedRule?.id ?? 'bridge-default',
       enabled: true,
       botName: resolvedBotName,
+      ...(resolvedTarget.botId ? { botId: resolvedTarget.botId } : {}),
       matchType: matchedRule?.matchType ?? (message.eventType === 'direct' ? 'direct' : 'at_me'),
       allowedConversations: matchedRule?.allowedConversations ?? [],
       allowedSenders: matchedRule?.allowedSenders ?? [],
@@ -3858,44 +4055,57 @@ export class DingTalkGatewayRuntime {
       inboundText: message.text,
       quality: this.qualityConfig
     })
-    const ruleName = binding.name || binding.id
+    let activeBinding = binding
+    const ruleName = activeBinding.name || activeBinding.id
 
-    const tokenContext = this.tokenStore.issue(
-      {
-        sourceKey,
-        conversationId: message.conversationId,
-        chatName: message.chatName,
-        eventType: message.eventType,
-        senderOpenDingTalkId: message.senderOpenDingTalkId,
-        senderUserId: message.senderUserId,
-        senderName: message.senderName,
-        messageId: message.messageId,
-        bindingId: binding.id,
-        botName: binding.botName,
-        inboundText: message.text.slice(0, 300),
-        sessionWebhook: message.sessionWebhook,
-        sessionWebhookExpiredTime: message.sessionWebhookExpiredTime,
-        writeMode: binding.writeMode,
-        replyMode: binding.replyMode,
-        confidenceThreshold: binding.confidenceThreshold,
-        dryRun: isDryRun,
-        knowledgeRefs: qualityAug.knowledgeRefs,
-        ruleName,
-        inboundReceivedAt
-      },
-      this.adapter.now()
-    )
+    const issueTokenForBinding = (targetBinding: RoutingBinding) =>
+      this.tokenStore.issue(
+        {
+          sourceKey,
+          conversationId: message.conversationId,
+          chatName: message.chatName,
+          eventType: message.eventType,
+          senderOpenDingTalkId: message.senderOpenDingTalkId,
+          senderUserId: message.senderUserId,
+          senderName: message.senderName,
+          messageId: message.messageId,
+          bindingId: targetBinding.id,
+          botName: targetBinding.botName,
+          inboundText: message.text.slice(0, 300),
+          sessionWebhook: message.sessionWebhook,
+          sessionWebhookExpiredTime: message.sessionWebhookExpiredTime,
+          writeMode: targetBinding.writeMode,
+          replyMode: targetBinding.replyMode,
+          confidenceThreshold: targetBinding.confidenceThreshold,
+          dryRun: isDryRun,
+          knowledgeRefs: qualityAug.knowledgeRefs,
+          ruleName,
+          inboundReceivedAt
+        },
+        this.adapter.now()
+      )
 
-    const source = this.sourceStore.get(sourceKey)
-    const storedSession = this.sessions.get(message.conversationId) ?? null
-    const existingSession =
-      (source?.session && source.session.botName === binding.botName ? source.session : null) ??
-      (storedSession && storedSession.botName === binding.botName ? storedSession : null)
+    const resolveExistingSession = (targetBinding: RoutingBinding): SessionMapping | null => {
+      const latestSource = this.sourceStore.get(sourceKey)
+      const stored = this.sessions.get(message.conversationId) ?? null
+      const matchesTarget = (sess: SessionMapping | null | undefined): sess is SessionMapping =>
+        Boolean(
+          sess &&
+            ((targetBinding.botId && sess.botId && sess.botId === targetBinding.botId) ||
+              sess.botName === targetBinding.botName)
+        )
+      if (matchesTarget(latestSource?.session)) return latestSource.session
+      if (matchesTarget(stored)) return stored
+      return null
+    }
+
+    let tokenContext = issueTokenForBinding(activeBinding)
+    let existingSession = resolveExistingSession(activeBinding)
 
     const orcaBin = this.adapter.resolveOrcaCliBin()
-    const delivery = await deliverMessageToOrcaBot({
+    let delivery = await deliverMessageToOrcaBot({
       message,
-      binding,
+      binding: activeBinding,
       tokenContext,
       existingSession,
       mediaAttachments,
@@ -3905,6 +4115,59 @@ export class DingTalkGatewayRuntime {
       execRunner: this.botDelivery.run,
       now: this.adapter.now()
     })
+
+    // 若投递因目标 Bot 不存在失败（例如 Bot 在缓存期内刚被改名），实时刷新 Bot 列表与 MCP 状态并尝试自动同步后重试一次
+    if (!delivery.ok && delivery.error && isBotNotFoundError(delivery.error)) {
+      const orcaRes = await fetchLocalOrcaBots(orcaBin, this.adapter.execRunner)
+      if (!orcaRes.error && orcaRes.bots.length > 0) {
+        this.cachedOrcaBots = orcaRes.bots
+        const mcpStatuses = await Promise.all(
+          orcaRes.bots.map((bot) =>
+            checkOrcaBotMcpStatus({
+              orcaBin,
+              botName: bot.name,
+              execRunner: this.adapter.execRunner,
+              now: this.adapter.now()
+            })
+          )
+        )
+        for (const st of mcpStatuses) {
+          if (st.botName) this.botMcpStatus[st.botName] = st
+        }
+        await this.syncBoundBotsWithDiscovery()
+        const refreshedBinding = this.resolveEffectiveRouting(
+          message,
+          this.sourceStore.get(sourceKey),
+          options.botNameOverride
+        )
+        if (refreshedBinding && refreshedBinding.botName !== activeBinding.botName) {
+          this.log(
+            `目标 Bot「${activeBinding.botName}」已失效，已自动同步为「${refreshedBinding.botName}」并重试投递`
+          )
+          activeBinding = refreshedBinding
+          tokenContext = issueTokenForBinding(activeBinding)
+          existingSession = resolveExistingSession(activeBinding)
+          this.sourceStore.updateMessageStatus({
+            sourceKey,
+            messageId: message.messageId,
+            updatedAt: this.adapter.now(),
+            botName: activeBinding.botName
+          })
+          delivery = await deliverMessageToOrcaBot({
+            message,
+            binding: activeBinding,
+            tokenContext,
+            existingSession,
+            mediaAttachments,
+            maxTurnsPerChat: this.settings.maxTurnsPerChat,
+            extraContextSection: qualityAug.promptSection,
+            orcaBin,
+            execRunner: this.botDelivery.run,
+            now: this.adapter.now()
+          })
+        }
+      }
+    }
 
     if (!delivery.ok) {
       if (!isDryRun) {
@@ -3917,7 +4180,7 @@ export class DingTalkGatewayRuntime {
             action: 'guardrail_blocked',
             summary: '连续发生异常，安全中心已自动降级为仅生成草稿',
             conversationId: message.conversationId,
-            botName: binding.botName
+            botName: activeBinding.botName
           })
         }
       }
@@ -3925,30 +4188,47 @@ export class DingTalkGatewayRuntime {
         sourceKey,
         messageId: message.messageId,
         updatedAt: this.adapter.now(),
+        botName: activeBinding.botName,
         knowledgeRefs: qualityAug.knowledgeRefs,
         ruleName,
         deliveryState: 'failed',
         decision: '助理投递失败，未自动回复'
       })
       this.log(
-        `投递给 Bot「${binding.botName}」失败（cli=${orcaBin}, dryRun=${isDryRun}）：${delivery.error ?? '未知错误'}`
+        `投递给 Bot「${activeBinding.botName}」失败（cli=${orcaBin}, dryRun=${isDryRun}）：${delivery.error ?? '未知错误'}`
       )
       this.recordAudit({
         action: 'system_error',
-        summary: `${isDryRun ? '[Dry-Run] ' : ''}投递给 Bot「${binding.botName}」失败：${delivery.error ?? '未知错误'}`,
+        summary: `${isDryRun ? '[Dry-Run] ' : ''}投递给 Bot「${activeBinding.botName}」失败：${delivery.error ?? '未知错误'}`,
         conversationId: message.conversationId,
-        botName: binding.botName
+        botName: activeBinding.botName
       })
       this.broadcastState()
       return {
         sourceKey,
         messageId: message.messageId,
         conversationId: message.conversationId,
-        botName: binding.botName,
+        botName: activeBinding.botName,
         replyToken: tokenContext.token,
         delivered: false,
         session: null,
         error: delivery.error
+      }
+    }
+
+    // 首次成功投递时自动回填不可变 botId，兼容旧配置
+    if (activeBinding.botId) {
+      if (activeBinding.id === 'bridge-default' && this.settings.defaultBotId !== activeBinding.botId) {
+        this.settings.defaultBotId = activeBinding.botId
+        await this.orca.storage.set(STORAGE_KEYS.defaultBotId, activeBinding.botId)
+      } else if (activeBinding.id === 'source-override') {
+        const curSrc = this.sourceStore.get(sourceKey)
+        if (curSrc?.botNameOverride && curSrc.botIdOverride !== activeBinding.botId) {
+          this.sourceStore.updateSourceConfig({
+            sourceKey,
+            botIdOverride: activeBinding.botId
+          })
+        }
       }
     }
 
@@ -3972,26 +4252,26 @@ export class DingTalkGatewayRuntime {
     }
 
     this.log(
-      `入站消息已路由至 Bot「${binding.botName}」（sourceKey=${sourceKey}, chatId=${delivery.session?.chatId ?? 'new'}, turn=${delivery.session?.turnCount ?? 1}/${this.settings.maxTurnsPerChat}, gatewayInMs=${gatewayInMs}, dryRun=${isDryRun}）`
+      `入站消息已路由至 Bot「${activeBinding.botName}」（sourceKey=${sourceKey}, chatId=${delivery.session?.chatId ?? 'new'}, turn=${delivery.session?.turnCount ?? 1}/${this.settings.maxTurnsPerChat}, gatewayInMs=${gatewayInMs}, dryRun=${isDryRun}）`
     )
     const routeSummary =
       delivery.rotationReason === 'max_turns'
-        ? `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${binding.botName}」（达到轮次上限 ${this.settings.maxTurnsPerChat}，自动轮换新会话）`
+        ? `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${activeBinding.botName}」（达到轮次上限 ${this.settings.maxTurnsPerChat}，自动轮换新会话）`
         : delivery.rotated
-          ? `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${binding.botName}」（旧会话已失效，自动新建会话）`
-          : `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${binding.botName}」`
+          ? `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${activeBinding.botName}」（旧会话已失效，自动新建会话）`
+          : `${isDryRun ? '[Dry-Run] ' : ''}已路由至 Bot「${activeBinding.botName}」`
     this.recordAudit({
       action: 'inbound_routed',
       summary: routeSummary,
       conversationId: message.conversationId,
-      botName: binding.botName
+      botName: activeBinding.botName
     })
     this.broadcastState()
     return {
       sourceKey,
       messageId: message.messageId,
       conversationId: message.conversationId,
-      botName: binding.botName,
+      botName: activeBinding.botName,
       replyToken: tokenContext.token,
       delivered: true,
       session: delivery.session ?? null
@@ -4512,6 +4792,304 @@ export class DingTalkGatewayRuntime {
     return {
       status: 200,
       body: { ok: true, status: 'skipped', conversationId: ctx.conversationId, latency }
+    }
+  }
+
+  /**
+   * 处理 MCP 受控主动发信/补发请求（`POST /v1/reply/proactive`）。
+   * 仅允许发往网关已记录/已授权的会话：支持按 `conversationId` 或联系人/群名精确匹配；
+   * 若未找到或命中多个同名会话一律明确报错绝不乱发；复用出站安全护栏、紧急停止、黑名单、限流与审计记录。
+   *
+   * @param payload 受控主动发信请求载荷。
+   * @returns 回环 HTTP 响应。
+   */
+  private async handleLoopbackProactiveReply(
+    payload: ProactiveReplyPayload
+  ): Promise<LoopbackActionResponse> {
+    const now = this.adapter.now()
+    const conversationId = (payload.conversationId ?? '').trim()
+    const targetName = (payload.targetName ?? '').trim()
+    const rawText = payload.text ?? ''
+    const reason = (payload.reason ?? '').trim()
+
+    if (!rawText.trim() || rawText.length > 10_000 || (!conversationId && !targetName)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: 'invalid_params',
+          message: 'text 为必填非空字符串（上限 10000 字），且 conversationId 与 targetName 至少提供一个'
+        }
+      }
+    }
+
+    // 1) 紧急停止检查
+    if (this.safetyPolicy.emergencyStop) {
+      this.recordAudit({
+        action: 'guardrail_blocked',
+        summary: `受控主动发信被拦截：紧急停止已激活（target=${conversationId || targetName}）`,
+        ...(conversationId ? { conversationId } : {})
+      })
+      this.broadcastState()
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: 'emergency_stop',
+          message: '安全中心已开启紧急停止，禁止所有外发操作'
+        }
+      }
+    }
+
+    // 2) 仅在网关已记录会话中精确解析唯一目标
+    const allSources = this.sourceStore.getAll()
+    let matches: SourceRecord[] = []
+    if (conversationId) {
+      matches = allSources.filter((item) => item.conversationId === conversationId)
+      if (targetName) {
+        matches = matches.filter(
+          (item) => item.chatName === targetName || item.senderName === targetName
+        )
+      }
+    } else {
+      matches = allSources.filter(
+        (item) => item.chatName === targetName || item.senderName === targetName
+      )
+    }
+
+    if (matches.length === 0) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error: 'target_not_found',
+          message: `未在网关已记录会话中找到目标「${conversationId || targetName}」，仅允许向已记录/已授权会话主动发信`
+        }
+      }
+    }
+
+    if (matches.length > 1) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'ambiguous_target',
+          message: `匹配到 ${matches.length} 个同名会话，请改用精确 conversationId 指定唯一目标`,
+          candidates: matches.map((item) => ({
+            sourceKey: item.sourceKey,
+            conversationId: item.conversationId,
+            chatType: item.chatType,
+            chatName: item.chatName,
+            senderName: item.senderName
+          }))
+        }
+      }
+    }
+
+    const source = matches[0]
+    const last = source.messages.at(-1)
+    if (!source.conversationId) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: 'invalid_target',
+          message: '目标会话缺少有效 conversationId，无法发送'
+        }
+      }
+    }
+
+    // 3) 黑名单检查（复用安全策略黑名单，绝不向被拉黑目标外发）
+    const blacklistSet = new Set(
+      this.safetyPolicy.blacklist.map((entry) => entry.trim()).filter(Boolean)
+    )
+    const targetTokens = [
+      source.conversationId,
+      source.senderOpenDingTalkId,
+      source.senderUserId ?? '',
+      source.chatName,
+      source.senderName
+    ].filter(Boolean)
+    if (targetTokens.some((tok) => blacklistSet.has(tok))) {
+      this.recordAudit({
+        action: 'guardrail_blocked',
+        summary: `受控主动发信被拦截：目标「${source.chatName}」位于安全中心黑名单中`,
+        conversationId: source.conversationId
+      })
+      this.broadcastState()
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: 'safety_blocked',
+          message: `目标会话「${source.chatName}」位于安全中心黑名单中，已禁止外发`
+        }
+      }
+    }
+
+    // 4) 复用出站安全护栏（拦截本机路径、内网地址、密钥、代码块等）
+    const guardrail = evaluateOutboundGuardrails(rawText, {
+      blockCodeBlocks: this.settings.blockCodeBlocks
+    })
+    if (guardrail.blocked) {
+      const blockReason = guardrail.reasons.join('；')
+      this.log(`受控主动发信被护栏拦截（${source.chatName}）：${blockReason}`)
+      this.recordAudit({
+        action: 'guardrail_blocked',
+        summary: `受控主动发信被护栏拦截（${source.chatName}）：${blockReason}`,
+        conversationId: source.conversationId
+      })
+      this.broadcastState()
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: 'guardrail_blocked',
+          message: `出站安全护栏拦截：${blockReason}`,
+          reasons: guardrail.reasons
+        }
+      }
+    }
+
+    const finalText = guardrail.sanitizedText || rawText.trim()
+    if (!finalText) {
+      return {
+        status: 400,
+        body: { ok: false, error: 'empty_text', message: '过滤后发送正文为空' }
+      }
+    }
+
+    // 5) 复用单会话限流器
+    const rateCheck = this.rateLimiter.tryAcquire(
+      source.conversationId,
+      this.settings.rateLimitMaxPerMinute,
+      now
+    )
+    if (!rateCheck.allowed) {
+      const rateMsg = `触发单会话每分钟限流（上限 ${this.settings.rateLimitMaxPerMinute} 条/分钟）`
+      this.log(`受控主动发信触发限流（${source.chatName}）：${rateMsg}`)
+      this.recordAudit({
+        action: 'guardrail_blocked',
+        summary: `受控主动发信触发限流（${source.chatName}）：${rateMsg}`,
+        conversationId: source.conversationId
+      })
+      this.broadcastState()
+      return {
+        status: 429,
+        body: {
+          ok: false,
+          error: 'rate_limited',
+          message: rateMsg
+        }
+      }
+    }
+
+    // 6) 解析引用消息（仅允许引用同一会话内已记录的历史消息）
+    const quoteMsgId = (payload.quoteMessageId ?? '').trim()
+    const quotedRecord = quoteMsgId
+      ? source.messages.find((item) => item.messageId === quoteMsgId || item.id === quoteMsgId)
+      : undefined
+    if (quoteMsgId && !quotedRecord) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: 'quote_not_found',
+          message: `未在会话「${source.chatName}」中找到指定的引用消息 ID：${quoteMsgId}`
+        }
+      }
+    }
+
+    // 7) 确定受控写通道并执行外发（演练会话仅走 dry_run）
+    const policy = this.describePolicy(source, this.latestTarget(source))
+    const writeMode: WriteMode =
+      policy.manualMode === 'stream_webhook'
+        ? writeModeFromPrimary(this.settings.writePrimaryMode)
+        : policy.manualMode
+    const isDryRun = Boolean(last?.dryRun)
+
+    const sendStartedAt = this.adapter.now()
+    const sendRes = isDryRun
+      ? { ok: true as const, deliveredBy: 'dry_run' as const, sentMessageId: undefined as string | undefined }
+      : await sendDingTalkReply(
+          {
+            conversationId: source.conversationId,
+            eventType: last?.eventType ?? source.eventType,
+            messageId: quotedRecord?.messageId ?? last?.messageId ?? `proactive-${now}`,
+            senderOpenDingTalkId: last?.senderOpenDingTalkId ?? source.senderOpenDingTalkId,
+            senderUserId: last?.senderUserId ?? source.senderUserId,
+            text: finalText,
+            writeMode,
+            allowUserFallback: this.settings.allowUserFallback,
+            aiTagOnUserFallback: this.settings.aiTagOnUserFallback,
+            idempotencySeed: `proactive|${source.conversationId}|${now}|${finalText}`,
+            ...(quotedRecord?.messageId && quotedRecord?.senderOpenDingTalkId
+              ? {
+                  quoteMessageId: quotedRecord.messageId,
+                  quoteSenderOpenId: quotedRecord.senderOpenDingTalkId
+                }
+              : {})
+          },
+          this.getOutboundDeps()
+        )
+    const finishedAt = this.adapter.now()
+
+    if (!sendRes.ok || !sendRes.deliveredBy) {
+      const errMsg = sendRes.error ?? '受控主动发信失败'
+      this.log(`受控主动发信失败（${source.chatName}）：${errMsg}`)
+      this.recordAudit({
+        action: 'system_error',
+        summary: `受控主动发信失败（${source.chatName}）：${errMsg}`,
+        conversationId: source.conversationId
+      })
+      this.broadcastState()
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          error: 'outbound_failed',
+          message: errMsg
+        }
+      }
+    }
+
+    if (!isDryRun) {
+      this.echoSuppressor.recordOutbound(source.conversationId, finalText, finishedAt)
+    }
+
+    if (last) {
+      this.sourceStore.appendManual(source.sourceKey, last.id, {
+        text: finalText,
+        via: sendRes.deliveredBy,
+        at: finishedAt,
+        ...(sendRes.sentMessageId ? { sentMessageId: sendRes.sentMessageId } : {}),
+        ...(quotedRecord?.messageId ? { quotedMessageId: quotedRecord.messageId } : {})
+      })
+    }
+
+    const summaryText =
+      `${isDryRun ? '[Dry-Run] ' : ''}受控主动发信已发送（${source.chatName}，通道：${sendRes.deliveredBy}` +
+      `${reason ? `，原因：${reason}` : ''}）`
+    this.log(`${summaryText} | sendMs=${Math.max(0, Math.round(finishedAt - sendStartedAt))}`)
+    this.recordAudit({
+      action: 'outbound_sent',
+      summary: summaryText,
+      conversationId: source.conversationId,
+      detail: finalText.slice(0, 120)
+    })
+    this.broadcastState()
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        status: 'sent',
+        sourceKey: source.sourceKey,
+        conversationId: source.conversationId,
+        chatName: source.chatName,
+        deliveredBy: sendRes.deliveredBy,
+        ...(sendRes.sentMessageId ? { sentMessageId: sendRes.sentMessageId } : {})
+      }
     }
   }
 

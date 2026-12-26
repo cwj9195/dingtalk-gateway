@@ -61,6 +61,20 @@ export interface SkipReplyPayload {
   readonly reason: string
 }
 
+/** 受控主动发信/补发接口的请求载荷。 */
+export interface ProactiveReplyPayload {
+  /** 目标钉钉会话 ID（优先精确匹配；与 targetName 至少提供一个）。 */
+  readonly conversationId?: string
+  /** 目标联系人或群聊名称（仅精确匹配网关已记录会话）。 */
+  readonly targetName?: string
+  /** 拟发送正文。 */
+  readonly text: string
+  /** 可选的主人授权说明或补发原因。 */
+  readonly reason?: string
+  /** 可选的同会话历史消息 ID（用于引用回复）。 */
+  readonly quoteMessageId?: string
+}
+
 /** 回环接口响应结构。 */
 export interface LoopbackActionResponse {
   /** HTTP 状态码。 */
@@ -75,6 +89,8 @@ export interface LoopbackGatewayHandlers {
   onSubmitReply(payload: SubmitReplyPayload): Promise<LoopbackActionResponse>
   /** 处理 Bot 主动跳过回复（Bearer authToken）。 */
   onSkipReply(payload: SkipReplyPayload): Promise<LoopbackActionResponse>
+  /** 可选：处理主人明确授权后的受控主动发信/补发请求（Bearer authToken）。 */
+  onProactiveReply?(payload: ProactiveReplyPayload): Promise<LoopbackActionResponse>
   /** 可选：处理本机大屏收发台 /api/* 请求（已通过 Host + Cookie + 同源 Origin，或 /api/test/simulate-inbound 的 Bearer authToken 校验）。 */
   onWebApiRequest?(params: {
     readonly method: string
@@ -832,6 +848,45 @@ export class LoopbackGatewayServer {
           return
         }
         const result = await this.options.handlers.onSkipReply({ replyToken, reason })
+        sendJson(res, result.status, result.body)
+        return
+      }
+
+      if (subPath === '/reply/proactive') {
+        if (!this.options.handlers.onProactiveReply) {
+          sendJson(res, 404, { ok: false, error: 'not_found' })
+          return
+        }
+        const conversationId =
+          typeof body.conversationId === 'string' && body.conversationId.trim()
+            ? body.conversationId.trim()
+            : undefined
+        const targetName =
+          typeof body.targetName === 'string' && body.targetName.trim()
+            ? body.targetName.trim()
+            : undefined
+        const text = typeof body.text === 'string' ? body.text : ''
+        const reason =
+          typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined
+        const quoteMessageId =
+          typeof body.quoteMessageId === 'string' && body.quoteMessageId.trim()
+            ? body.quoteMessageId.trim()
+            : undefined
+        if (!text.trim() || text.length > 10_000 || (!conversationId && !targetName)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_params',
+            message: 'text 必填且不超过 10000 字，conversationId 与 targetName 至少提供一个'
+          })
+          return
+        }
+        const result = await this.options.handlers.onProactiveReply({
+          ...(conversationId ? { conversationId } : {}),
+          ...(targetName ? { targetName } : {}),
+          text,
+          ...(reason ? { reason } : {}),
+          ...(quoteMessageId ? { quoteMessageId } : {})
+        })
         sendJson(res, result.status, result.body)
         return
       }
