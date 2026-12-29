@@ -822,6 +822,15 @@ ${consoleViewsCss}
               <button id="saveGuardrailBtn" class="primary">保存频率与草稿参数</button>
             </div>
           </div>
+          <div class="adv-card" data-search-item="通知来源过滤 工作汇报 日志 钉钉运动 忽略名单">
+            <h4>通知来源过滤</h4>
+            <small>内置已过滤「工作汇报(日志)」「钉钉运动」「钉钉电话」等系统推送，不进入会话列表也不触发 AI。下方填写额外要忽略的来源名称关键词（逗号或换行分隔），保存后同时清理已留存记录。</small>
+            <div class="field">
+              <label for="advIgnoredSources">额外忽略来源</label>
+              <textarea id="advIgnoredSources" rows="2" placeholder="例如：考勤提醒, 系统公告"></textarea>
+            </div>
+            <div class="btn-group"><button id="saveIgnoredSourcesBtn" class="primary">保存忽略名单</button></div>
+          </div>
         </section>
 
         <!-- 4. 账号与连接 -->
@@ -2701,6 +2710,9 @@ ${consoleViewsCss}
     if ($('advDeliveryWorktree') && document.activeElement !== $('advDeliveryWorktree')) {
       $('advDeliveryWorktree').value = snap.settings.deliveryWorktree || '';
     }
+    if ($('advIgnoredSources') && document.activeElement !== $('advIgnoredSources')) {
+      $('advIgnoredSources').value = snap.settings.ignoredNotificationSources || '';
+    }
     if ($('deliverySetupNotice')) {
       $('deliverySetupNotice').hidden = !snap.deliverySetupHint;
       $('deliverySetupNotice').textContent = snap.deliverySetupHint || '';
@@ -3142,6 +3154,14 @@ ${consoleViewsCss}
     });
 
     if ($('deliverySetupOpenBtn')) $('deliverySetupOpenBtn').addEventListener('click', () => openSettingsPage('account'));
+    if ($('saveIgnoredSourcesBtn')) $('saveIgnoredSourcesBtn').addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/settings', { ignoredNotificationSources: $('advIgnoredSources').value.trim() });
+        state.snapshot = res.snapshot;
+        showToast('通知来源过滤已保存');
+        renderAll();
+      } catch (err) { showToast(err.message, 'danger'); }
+    });
     if ($('saveDeliveryWorktreeBtn')) $('saveDeliveryWorktreeBtn').addEventListener('click', async () => {
       try {
         const val = $('advDeliveryWorktree').value.trim();

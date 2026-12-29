@@ -543,6 +543,8 @@ export interface GatewaySettings {
   themeMode: ThemeMode
   /** 投递终端使用的工作区路径或 Orca 选择器；留空自动检测，新设备无法检测时提示配置。 */
   deliveryWorktree?: string
+  /** 额外忽略的通知来源名称/关键词（逗号或换行分隔；内置工作汇报(日志)、钉钉运动等始终过滤）。 */
+  ignoredNotificationSources?: string
 }
 
 /** 网关持久化通道与审批配置（存储在 orca.storage）。 */
@@ -1075,7 +1077,8 @@ export const DEFAULT_GATEWAY_SETTINGS: GatewaySettings = {
   maxTurnsPerChat: 20,
   themeAccent: 'blue',
   themeMode: 'system',
-  deliveryWorktree: ''
+  deliveryWorktree: '',
+  ignoredNotificationSources: ''
 }
 
 /** 通道与审批配置默认值（默认 dws_user 写入，无需先配企业机器人）。 */

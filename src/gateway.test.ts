@@ -2003,6 +2003,28 @@ describe('实机缺陷回归测试（5 项缺陷 + Dry-Run 演练全链路）', 
       isSystemOrCallNotification(makeMessage({ senderName: '某同事', text: '[语音通话] 通话时长 7:16' })),
       true
     )
+    assert.equal(
+      isSystemOrCallNotification(makeMessage({
+        senderName: '工作汇报(日志)',
+        text: '[日志]:项耀辉的信息中心日志(新) url: https://landray.dingtalkapps.com/ali/app/report/viewReport_new.html?id=1'
+      })),
+      true
+    )
+    assert.equal(
+      isSystemOrCallNotification(makeMessage({
+        senderName: '钉钉运动',
+        text: '![image](https://gw.alicdn.com/imagextra/i3/O1C.png)'
+      })),
+      true
+    )
+    assert.equal(
+      isSystemOrCallNotification(makeMessage({ senderName: '考勤提醒' }), ['考勤', '公告']),
+      true
+    )
+    assert.equal(
+      isSystemOrCallNotification(makeMessage({ senderName: '蔡文嘉', text: '帮忙看下 PR' }), ['考勤', '公告']),
+      false
+    )
 
     setGatewayRuntimeAdapter({
       persistRuntimeFile: false,

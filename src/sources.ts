@@ -971,6 +971,15 @@ export class SourceStore {
   }
 
   /**
+   * 删除单个来源记录。
+   * @param key 来源键。
+   * @returns 是否确实删除了一条记录。
+   */
+  remove(key: string): boolean {
+    return this.sources.delete(key)
+  }
+
+  /**
    * 清空内存中的全部来源记录。
    */
   clear(): void {

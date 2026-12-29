@@ -254,20 +254,25 @@ function inferNonTextPlaceholder(merged: Record<string, unknown>, msgType: strin
 /** 从真实 dws v1.0.73 内联图片消息正文中提取 mediaId 的正则（兼容 `[图片消息](mediaId=$...)`）。 */
 const INLINE_MEDIA_ID_RE = /mediaId=([^\s)\]]+)/g
 
-/** 已知系统伪发送者名称集合（钉钉电话/系统通知等，严禁当作真实外部消息入站）。 */
+/** 已知系统伪发送者名称集合（钉钉电话/系统通知/日志推送/运动推送等，严禁当作真实外部消息入站）。 */
 const SYSTEM_PSEUDO_SENDERS = new Set([
   '钉钉电话',
   '钉钉语音通话',
   '钉钉视频通话',
   '系统通知',
-  '系统消息'
+  '系统消息',
+  '工作汇报(日志)',
+  '工作汇报（日志）',
+  '钉钉运动'
 ])
 
-/** 纯通话时长或系统通话伪消息正文特征正则列表。 */
+/** 纯通话时长或系统通知伪消息正文特征正则列表。 */
 const SYSTEM_CALL_TEXT_PATTERNS: readonly RegExp[] = [
   /^\[(?:语音通话|视频通话|钉钉电话|通话|电话)\]/,
   /^最近通话[：:]/,
-  /^(?:通话时长|未接来电|未接语音通话|未接视频通话|已取消语音通话|已取消视频通话|对方已拒绝|对方无应答)/
+  /^(?:通话时长|未接来电|未接语音通话|未接视频通话|已取消语音通话|已取消视频通话|对方已拒绝|对方无应答)/,
+  /^\[日志\][:：]/,
+  /landray\.dingtalkapps\.com\/[^\s]*viewReport_new\.html/i
 ]
 
 /**
@@ -584,34 +589,59 @@ export function isSelfInboundMessage(
   return false
 }
 
-/**
- * 判断一条入站消息是否属于钉钉系统伪发送者（如「钉钉电话」）或纯语音/视频通话状态通知。
- *
- * @param message 标准化入站消息。
- * @returns 为系统或通话伪通知时返回 true。
- */
-export function isSystemOrCallNotification(message: NormalizedInboundMessage): boolean {
-  const lowerSenderType = message.senderType.trim().toLowerCase()
+/** 解析用户配置的额外忽略来源（逗号、中文逗号或换行分隔）。 */
+export function parseIgnoredNotificationSources(raw: string | undefined | null): string[] {
+  return String(raw || '')
+    .split(/[,，\n\r;；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** 判断来源名称是否命中内置系统通知或用户自定义忽略名单。 */
+export function isIgnoredNotificationSource(
+  source: {
+    readonly senderName?: string
+    readonly chatName?: string
+    readonly text?: string
+    readonly lastMessagePreview?: string
+    readonly senderType?: string
+  },
+  extraNames: readonly string[] = []
+): boolean {
+  const lowerSenderType = (source.senderType || '').trim().toLowerCase()
   if (lowerSenderType === 'system' || lowerSenderType === 'sys' || lowerSenderType === 'official') {
     return true
   }
-
-  const senderName = message.senderName.trim()
-  const chatName = message.chatName.trim()
+  const normalize = (value: string) => value.trim().replace(/（/g, '(').replace(/）/g, ')')
+  const senderName = normalize(source.senderName || '')
+  const chatName = normalize(source.chatName || '')
+  const names = [senderName, chatName].filter(Boolean)
   if (
-    SYSTEM_PSEUDO_SENDERS.has(senderName) ||
-    SYSTEM_PSEUDO_SENDERS.has(chatName) ||
-    senderName.startsWith('钉钉电话') ||
-    chatName.startsWith('钉钉电话')
+    names.some((name) =>
+      SYSTEM_PSEUDO_SENDERS.has(name) ||
+      name.startsWith('钉钉电话') ||
+      extraNames.some((keyword) => keyword && name.includes(keyword))
+    )
   ) {
     return true
   }
+  const text = (source.text || source.lastMessagePreview || '').trim()
+  return SYSTEM_CALL_TEXT_PATTERNS.some((pattern) => pattern.test(text))
+}
 
-  const text = message.text.trim()
-  if (SYSTEM_CALL_TEXT_PATTERNS.some((pattern) => pattern.test(text))) {
-    return true
-  }
-  return false
+/**
+ * 判断一条入站消息是否属于钉钉系统伪发送者（如「钉钉电话」「工作汇报(日志)」「钉钉运动」）
+ * 或纯语音/视频通话状态通知。
+ *
+ * @param message 标准化入站消息。
+ * @param extraNames 用户自定义额外忽略来源关键词。
+ * @returns 为系统或通话伪通知时返回 true。
+ */
+export function isSystemOrCallNotification(
+  message: NormalizedInboundMessage,
+  extraNames: readonly string[] = []
+): boolean {
+  return isIgnoredNotificationSource(message, extraNames)
 }
 
 /**

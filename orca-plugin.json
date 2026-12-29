@@ -180,6 +180,13 @@
         "description": "后台 Bot 投递终端所在的工作区路径或 Orca 选择器（留空自动检测；新设备无法检测时请在设置中指定）。",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "ignoredNotificationSources",
+        "title": "忽略的通知来源",
+        "description": "逗号或换行分隔的来源名称关键词；内置过滤工作汇报(日志)、钉钉运动、钉钉电话等系统推送。",
+        "type": "string",
+        "default": ""
       }
     ],
     "panels": [

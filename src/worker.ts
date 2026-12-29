@@ -35,9 +35,11 @@ import {
   EchoSuppressor,
   isFatalDwsError,
   isSelfInboundMessage,
+  isIgnoredNotificationSource,
   isSystemOrCallNotification,
   MessageMerger,
   parseDwsNdjsonLine,
+  parseIgnoredNotificationSources,
   resolveDwsBin,
   resolveDwsSelfIdentity,
   type DwsListenKind,
@@ -450,7 +452,10 @@ function normalizeSettings(raw: Record<string, JsonValue> | null | undefined): G
     ),
     themeAccent: normalizeThemeAccent(src.themeAccent),
     themeMode: normalizeThemeMode(src.themeMode),
-    deliveryWorktree: typeof src.deliveryWorktree === 'string' ? src.deliveryWorktree.trim() : ''
+    deliveryWorktree: typeof src.deliveryWorktree === 'string' ? src.deliveryWorktree.trim() : '',
+    ignoredNotificationSources: typeof src.ignoredNotificationSources === 'string'
+      ? src.ignoredNotificationSources.trim()
+      : ''
   }
 }
 
@@ -744,6 +749,28 @@ export class DingTalkGatewayRuntime {
     // 启动后立即异步发现本机自身身份、Orca Bot 列表、各 Bot MCP 状态与钉钉机器人（绝不阻塞激活）
     void this.refreshDiscovery({ force: true, includeDingTalk: true })
     void this.refreshDeliverySetupHint()
+    this.pruneIgnoredSources()
+  }
+
+  /** 清理已持久化的通知类来源及其待审草稿（内置规则 + 用户自定义名单）。 */
+  private pruneIgnoredSources(): void {
+    const extraNames = parseIgnoredNotificationSources(this.settings.ignoredNotificationSources)
+    const removed = new Set<string>()
+    for (const source of this.sourceStore.getAll()) {
+      if (isIgnoredNotificationSource({
+        senderName: source.senderName,
+        chatName: source.chatName,
+        text: source.lastMessagePreview
+      }, extraNames)) {
+        removed.add(source.sourceKey)
+        this.sourceStore.remove(source.sourceKey)
+      }
+    }
+    if (!removed.size) return
+    this.drafts = this.drafts.filter((d) => !d.sourceKey || !removed.has(d.sourceKey))
+    this.sourceStore.save()
+    this.log(`已清理 ${removed.size} 个通知类来源：${Array.from(removed).join(', ')}`)
+    this.broadcastState()
   }
 
   /** 校验投递工作区是否可用；新设备自动检测失败时生成可操作的配置提醒。 */
@@ -1046,9 +1073,9 @@ export class DingTalkGatewayRuntime {
         return
       }
 
-      // 2) 系统伪会话与通话状态通知过滤（如 钉钉电话、[语音通话] 通话时长等）
-      if (isSystemOrCallNotification(message)) {
-        this.log(`忽略系统/通话通知：${message.senderName} (${message.text.slice(0, 40)})`)
+      // 2) 系统伪会话与通知类推送过滤（钉钉电话、工作汇报(日志)、钉钉运动及用户自定义名单）
+      if (isSystemOrCallNotification(message, parseIgnoredNotificationSources(this.settings.ignoredNotificationSources))) {
+        this.log(`忽略系统/通知推送：${message.senderName} (${message.text.slice(0, 40)})`)
         return
       }
 
@@ -2499,6 +2526,9 @@ export class DingTalkGatewayRuntime {
     }
     if (sanitizedPatch.deliveryWorktree !== undefined || sanitizedPatch.defaultBotName !== undefined) {
       await this.refreshDeliverySetupHint()
+    }
+    if (sanitizedPatch.ignoredNotificationSources !== undefined) {
+      this.pruneIgnoredSources()
     }
     this.broadcastState()
   }
