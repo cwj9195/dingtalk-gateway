@@ -11,7 +11,7 @@ import path from 'node:path'
 /** MCP 协议版本与服务标识。 */
 const SERVER_INFO = {
   name: 'dingtalk-gateway',
-  version: '1.0.0'
+  version: '1.0.1'
 }
 
 /** 回环瞬态连接/运行态重建重试退避序列（毫秒）。 */

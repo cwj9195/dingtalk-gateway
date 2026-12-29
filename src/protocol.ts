@@ -6,7 +6,7 @@
 import { fileURLToPath } from 'node:url'
 
 /** 对外报告的插件发行版本，与 orca-plugin.json 的 version 一致。 */
-export const GATEWAY_VERSION = '1.0.0'
+export const GATEWAY_VERSION = '1.0.1'
 
 /** 侧栏群成员头像复查周期，同时限制连续打开面板的查询频率。 */
 export const GROUP_AVATAR_REFRESH_MS = 10 * 60 * 1000
