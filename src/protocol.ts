@@ -3,6 +3,8 @@
  * Worker、Panel、本机大屏收发台及测试统一引用本文件，保证端到端类型安全与一致默认值。
  */
 
+import { fileURLToPath } from 'node:url'
+
 /** 对外报告的插件发行版本，与 orca-plugin.json 的 version 一致。 */
 export const GATEWAY_VERSION = '1.0.0'
 
@@ -541,6 +543,8 @@ export interface GatewaySettings {
   themeAccent: ThemeAccent
   /** 全局明暗外观模式（默认 system，持久化在 orca.storage）。 */
   themeMode: ThemeMode
+  /** 投递终端使用的工作区路径或 Orca 选择器；留空自动检测，新设备无法检测时提示配置。 */
+  deliveryWorktree?: string
 }
 
 /** 网关持久化通道与审批配置（存储在 orca.storage）。 */
@@ -1050,6 +1054,8 @@ export interface GatewaySnapshot {
   storagePolicy?: StoragePolicyConfig
   /** 配置自动备份与规则历史摘要列表。 */
   configBackups?: ConfigBackupSummary[]
+  /** 新设备未检测到投递工作区时的配置提醒（空字符串表示无需提醒）。 */
+  deliverySetupHint?: string
 }
 
 /** 插件默认设置（bridge 风格开箱即用 + 安全自动回复总闸）。 */
@@ -1070,7 +1076,8 @@ export const DEFAULT_GATEWAY_SETTINGS: GatewaySettings = {
   aiTagOnManualReply: false,
   maxTurnsPerChat: 20,
   themeAccent: 'blue',
-  themeMode: 'system'
+  themeMode: 'system',
+  deliveryWorktree: ''
 }
 
 /** 通道与审批配置默认值（默认 dws_user 写入，无需先配企业机器人）。 */
@@ -1086,9 +1093,10 @@ export const DEFAULT_CHANNEL_CONFIG: GatewayChannelConfig = {
 /** 钉钉网关开源项目 GitHub 仓库地址（用于面板与中控台外链及 Star 引导）。 */
 export const GITHUB_REPO_URL = 'https://github.com/cwj9195/dingtalk-gateway'
 
-/** 专属 MCP Server 的默认绝对路径（用于面板展示与一键挂载）。 */
-export const DEFAULT_MCP_SCRIPT_PATH =
-  '/Users/amoy/Desktop/project/cwj/dingtalk-gateway/mcp/dingtalk-reply-mcp.mjs'
+/** 专属 MCP Server 的默认绝对路径（随插件安装目录自动解析，用于面板展示与一键挂载）。 */
+export const DEFAULT_MCP_SCRIPT_PATH = fileURLToPath(
+  new URL('../mcp/dingtalk-reply-mcp.mjs', import.meta.url)
+)
 
 /**
  * 构造针对指定 Orca Bot 的专属 MCP 挂载命令（优先使用绝对 node 路径）。

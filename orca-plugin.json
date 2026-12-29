@@ -173,6 +173,13 @@
         "description": "默认关闭（--ai-tag=false）。开启后以用户身份发信时会保留钉钉 AI 发送角标。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "deliveryWorktree",
+        "title": "投递终端工作区",
+        "description": "后台 Bot 投递终端所在的工作区路径或 Orca 选择器（留空自动检测；新设备无法检测时请在设置中指定）。",
+        "type": "string",
+        "default": ""
       }
     ],
     "panels": [

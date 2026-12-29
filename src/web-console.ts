@@ -377,6 +377,8 @@ export function renderWebConsoleHtml(): string {
   .img-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .img-chip button { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; border-radius: 50%; background: rgba(15,23,42,0.72); color: #fff; border: 0; font-size: 11px; line-height: 18px; text-align: center; }
   .md-toggle.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .btn-ico { display: inline-flex; align-items: center; gap: 6px; }
+  .btn-ico svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
   .media-strip { display: flex; gap: 8px; flex-wrap: wrap; }
   .media-thumb {
     width: 110px; height: 82px; object-fit: cover; border-radius: 6px;
@@ -398,6 +400,8 @@ export function renderWebConsoleHtml(): string {
   #composerInput { resize: vertical; min-height: 84px; padding: 10px 0; font-size: var(--fs-md); line-height: 1.6; border: 0; background: transparent; }
   #sendDraftBtn { padding: 8px 24px; }
   .composer-actions .btn-group { margin-left: auto; }
+  #manualComposer .composer-actions { justify-content: space-between; }
+  #manualComposer .composer-actions .btn-group { margin-left: 0; }
   .btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
   /* Right Column: Pending Queue & Session Info */
@@ -643,6 +647,10 @@ ${consoleViewsCss}
   <div id="mpSubbar" class="mp-subbar"><div id="mpSubbarInner" class="mp-subbar-inner"></div></div>
 
   ${consoleViewsHtml}
+  <div id="deliverySetupBanner" class="ext-alert warn" style="margin:8px 16px 0;" hidden>
+    <span id="deliverySetupBannerText"></span>
+    <button type="button" id="deliverySetupOpenBtn">前往配置</button>
+  </div>
   ${managementHtml}
   <!-- Full-page Settings View -->
   <section id="settingsView" class="settings-view" aria-label="设置">
@@ -836,6 +844,15 @@ ${consoleViewsCss}
               <div id="sessionMappingsList" style="display:flex; flex-direction:column; gap:6px; max-height:170px; overflow-y:auto; margin-top:8px;"></div>
             </details>
           </div>
+          <div class="adv-card" data-search-item="投递终端工作区 deliveryWorktree 新设备配置 提醒">
+            <h4>投递终端工作区</h4>
+            <div id="deliverySetupNotice" class="ext-alert warn" hidden></div>
+            <div class="field">
+              <label for="advDeliveryWorktree">Bot 所在文件夹路径或工作区选择器（留空自动检测）</label>
+              <input id="advDeliveryWorktree" type="text" placeholder="留空自动检测，例如 path:/.../bots/..." />
+            </div>
+            <div class="btn-group"><button id="saveDeliveryWorktreeBtn" class="primary">保存投递工作区</button></div>
+          </div>
           <div class="adv-card" data-search-item="收发账号 机器人 读写通道 dws stream 凭证 robotcode clientid clientsecret">
             <h4>收发通道与机器人凭证</h4>
             <div class="field">
@@ -974,10 +991,10 @@ ${consoleViewsCss}
         <div class="composer-actions">
           <div class="btn-group">
             <input id="manualImgInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
-            <button type="button" id="manualImgBtn" title="添加图片（最多 4 张）">🖼 图片</button>
-            <button type="button" id="manualMdBtn" class="md-toggle" title="切换 Markdown 格式发送">MD</button>
+            <button type="button" id="manualImgBtn" class="btn-ico" title="添加图片（最多 4 张）"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="M21 16l-5-5-4 4-2-2-5 5"/></svg>图片</button>
+            <button type="button" id="manualMdBtn" class="md-toggle btn-ico" title="切换 Markdown 格式发送"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15V9l2.5 3L12 9v6M16 9v6M14 13l2 2 2-2"/></svg>MD</button>
           </div>
-          <div class="btn-group"><button id="manualClear">清空</button><button class="primary" id="manualSend">发送回复</button></div>
+          <div class="btn-group"><button type="button" id="manualClear" class="btn-ico" title="清空输入与已添加图片"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>清空</button><button type="button" class="primary btn-ico" id="manualSend"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4 18-7z"/></svg><span id="manualSendLabel">发送回复</span></button></div>
         </div>
       </div>
       <div id="composer" class="composer" style="display:none;">
@@ -2320,7 +2337,7 @@ ${consoleViewsCss}
     }
     if (input.value !== (readEdit(key) ?? '')) input.value = readEdit(key) ?? '';
     input.disabled = busy;
-    $('manualSend').textContent = busy ? '处理中…' : last.dryRun ? '完成演练' : state.failed.has(key) ? '核对后重试' : '发送回复';
+    $('manualSendLabel').textContent = busy ? '处理中…' : last.dryRun ? '完成演练' : state.failed.has(key) ? '核对后重试' : '发送回复';
     $('manualSend').disabled = busy || (!input.value.trim() && imgList.length === 0);
     $('manualClear').disabled = busy;
     const onManualEdit = () => {
@@ -2681,6 +2698,19 @@ ${consoleViewsCss}
       });
     });
 
+    if ($('advDeliveryWorktree') && document.activeElement !== $('advDeliveryWorktree')) {
+      $('advDeliveryWorktree').value = snap.settings.deliveryWorktree || '';
+    }
+    if ($('deliverySetupNotice')) {
+      $('deliverySetupNotice').hidden = !snap.deliverySetupHint;
+      $('deliverySetupNotice').textContent = snap.deliverySetupHint || '';
+    }
+    if ($('deliverySetupBanner')) {
+      $('deliverySetupBanner').hidden = !snap.deliverySetupHint;
+      if ($('deliverySetupBannerText')) {
+        $('deliverySetupBannerText').textContent = '新设备待配置：' + (snap.deliverySetupHint || '');
+      }
+    }
     if ($('advBlockCodeBlocks')) $('advBlockCodeBlocks').checked = !!snap.settings.blockCodeBlocks;
     if ($('advAiTag')) $('advAiTag').checked = !!snap.settings.aiTagOnUserFallback;
     if ($('advManualAiTag')) $('advManualAiTag').checked = !!snap.settings.aiTagOnManualReply;
@@ -3107,6 +3137,17 @@ ${consoleViewsCss}
         state.snapshot = res.snapshot;
         delete $('saveChannelBtn').closest('.adv-card').dataset.dirty;
         showToast('读写模式与通道配置已保存');
+        renderAll();
+      } catch (err) { showToast(err.message, 'danger'); }
+    });
+
+    if ($('deliverySetupOpenBtn')) $('deliverySetupOpenBtn').addEventListener('click', () => openSettingsPage('account'));
+    if ($('saveDeliveryWorktreeBtn')) $('saveDeliveryWorktreeBtn').addEventListener('click', async () => {
+      try {
+        const val = $('advDeliveryWorktree').value.trim();
+        const res = await apiPost('/api/settings', { deliveryWorktree: val });
+        state.snapshot = res.snapshot;
+        showToast(val ? '投递工作区已保存' : '已恢复自动检测');
         renderAll();
       } catch (err) { showToast(err.message, 'danger'); }
     });

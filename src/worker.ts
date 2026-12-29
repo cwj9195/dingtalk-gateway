@@ -121,6 +121,7 @@ import {
   attachOrcaBotMcp,
   checkOrcaBotMcpStatus,
   createBotDeliveryRunner,
+  resolveDeliveryWorktreeSelector,
   defaultExecFileRunner,
   deliverMessageToOrcaBot,
   fetchLocalOrcaBots,
@@ -448,7 +449,8 @@ function normalizeSettings(raw: Record<string, JsonValue> | null | undefined): G
       num('maxTurnsPerChat', DEFAULT_GATEWAY_SETTINGS.maxTurnsPerChat, 0, 500)
     ),
     themeAccent: normalizeThemeAccent(src.themeAccent),
-    themeMode: normalizeThemeMode(src.themeMode)
+    themeMode: normalizeThemeMode(src.themeMode),
+    deliveryWorktree: typeof src.deliveryWorktree === 'string' ? src.deliveryWorktree.trim() : ''
   }
 }
 
@@ -555,6 +557,8 @@ export class DingTalkGatewayRuntime {
   private readonly adapter: GatewayRuntimeAdapter
   /** 普通回复与草稿改写共用一个独立的发送方。 */
   private readonly botDelivery: ReturnType<typeof createBotDeliveryRunner>
+  /** 新设备未检测到投递工作区时的配置提醒（空字符串表示就绪）。 */
+  private deliverySetupHint = ''
   private readonly disposables: Disposable[] = []
   private readonly dwsChannels = new Map<DwsListenKind, ManagedDwsChannel>()
   private readonly deduplicator = new CrossSourceDeduplicator()
@@ -638,7 +642,10 @@ export class DingTalkGatewayRuntime {
   constructor(orca: OrcaWorkerApi, adapter: GatewayRuntimeAdapter) {
     this.orca = orca
     this.adapter = adapter
-    this.botDelivery = createBotDeliveryRunner(adapter.execRunner, adapter.mcpScriptPath)
+    this.botDelivery = createBotDeliveryRunner(adapter.execRunner, adapter.mcpScriptPath, () => ({
+      deliveryWorktree: this.settings.deliveryWorktree,
+      defaultBotName: this.settings.defaultBotName
+    }))
     this.sourceStore = new SourceStore({
       filePath: adapter.sourcesFilePath ?? getDefaultSourcesFilePath(),
       persist: adapter.persistSourcesFile,
@@ -736,6 +743,22 @@ export class DingTalkGatewayRuntime {
 
     // 启动后立即异步发现本机自身身份、Orca Bot 列表、各 Bot MCP 状态与钉钉机器人（绝不阻塞激活）
     void this.refreshDiscovery({ force: true, includeDingTalk: true })
+    void this.refreshDeliverySetupHint()
+  }
+
+  /** 校验投递工作区是否可用；新设备自动检测失败时生成可操作的配置提醒。 */
+  private async refreshDeliverySetupHint(): Promise<void> {
+    try {
+      await resolveDeliveryWorktreeSelector(this.adapter.execRunner, this.adapter.resolveOrcaCliBin(), {
+        deliveryWorktree: this.settings.deliveryWorktree,
+        defaultBotName: this.settings.defaultBotName
+      })
+      this.deliverySetupHint = ''
+    } catch (error) {
+      this.deliverySetupHint = error instanceof Error ? error.message : String(error)
+      this.log(`投递工作区未就绪：${this.deliverySetupHint}`)
+      this.broadcastState()
+    }
   }
 
   /**
@@ -1260,7 +1283,8 @@ export class DingTalkGatewayRuntime {
       }),
       storagePolicy: { ...this.storagePolicy },
       configBackups: summarizeConfigBackups(this.configBackups),
-      transportTimeline: this.transportTimeline.slice(0, 60).map((e) => ({ ...e }))
+      transportTimeline: this.transportTimeline.slice(0, 60).map((e) => ({ ...e })),
+      ...(this.deliverySetupHint ? { deliverySetupHint: this.deliverySetupHint } : {})
     })
   }
 
@@ -2472,6 +2496,9 @@ export class DingTalkGatewayRuntime {
       await this.startListening()
     } else if (prevListening && !this.settings.listeningEnabled) {
       await this.stopListening()
+    }
+    if (sanitizedPatch.deliveryWorktree !== undefined || sanitizedPatch.defaultBotName !== undefined) {
+      await this.refreshDeliverySetupHint()
     }
     this.broadcastState()
   }
