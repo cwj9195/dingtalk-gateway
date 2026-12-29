@@ -3,8 +3,6 @@
  * Worker、Panel、本机大屏收发台及测试统一引用本文件，保证端到端类型安全与一致默认值。
  */
 
-import { fileURLToPath } from 'node:url'
-
 /** 对外报告的插件发行版本，与 orca-plugin.json 的 version 一致。 */
 export const GATEWAY_VERSION = '1.0.0'
 
@@ -1094,9 +1092,10 @@ export const DEFAULT_CHANNEL_CONFIG: GatewayChannelConfig = {
 export const GITHUB_REPO_URL = 'https://github.com/cwj9195/dingtalk-gateway'
 
 /** 专属 MCP Server 的默认绝对路径（随插件安装目录自动解析，用于面板展示与一键挂载）。 */
-export const DEFAULT_MCP_SCRIPT_PATH = fileURLToPath(
-  new URL('../mcp/dingtalk-reply-mcp.mjs', import.meta.url)
-)
+export const DEFAULT_MCP_SCRIPT_PATH = (() => {
+  const pathname = decodeURIComponent(new URL('../mcp/dingtalk-reply-mcp.mjs', import.meta.url).pathname)
+  return /^\/[A-Za-z]:/.test(pathname) ? pathname.slice(1) : pathname
+})()
 
 /**
  * 构造针对指定 Orca Bot 的专属 MCP 挂载命令（优先使用绝对 node 路径）。
