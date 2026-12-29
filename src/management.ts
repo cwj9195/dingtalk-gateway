@@ -2,8 +2,9 @@
 export const managementCss = `
   .rail { gap: clamp(9px,1vw,18px); justify-content: space-between; flex-wrap: wrap; }
   .rail button { font-size: 14px; }
-  #management { flex: 1; overflow: auto; min-height: 0; padding: clamp(14px,3vw,38px); }
-  .manage-wrap { max-width: 1120px; margin: auto; display: grid; gap: 18px; min-width: 0; }
+  #management { flex: 1; overflow-y: auto; min-height: 0; padding: 20px 24px; background: var(--bg); }
+  .manage-wrap { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  #manageDefaultBanner:empty { display: none; }
   .manage-head, .manage-title { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; justify-content: space-between; }
   #manageBack, #manageBots, #manageQuality, #manageRules, #manageSafety { display: none; }
   .manage-head h2 { font-size: var(--fs-lg); margin: 0; font-weight: 650; }

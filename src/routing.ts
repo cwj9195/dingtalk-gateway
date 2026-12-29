@@ -776,13 +776,79 @@ export function isClosedOrInvalidChatError(text: string): boolean {
   )
 }
 
+/** 投递终端工作区解析配置（均来自用户设置，绝不包含硬编码机器路径）。 */
+export interface DeliveryWorktreeConfig {
+  /** 用户配置的路径或 Orca 工作区选择器；留空时自动检测。 */
+  deliveryWorktree?: string
+  /** 默认 Bot 名称，用于优先匹配该 Bot 的 home folder 工作区。 */
+  defaultBotName?: string
+}
+
+/** 已知的 Orca 工作区选择器前缀。 */
+const WORKTREE_SELECTOR_PREFIX = /^(?:path|id|folder|identity|name|branch):/i
+
+/**
+ * 解析投递终端使用的工作区选择器：优先用户配置，其次从 `orca worktree ps --json` 自动检测。
+ * 新设备检测不到可用工作区时返回可操作的配置提示，由调用方引导用户设置。
+ *
+ * @param runner 本机 CLI 执行器。
+ * @param binary Orca CLI 路径。
+ * @param config 用户配置与默认 Bot 名称。
+ * @returns 可直接传给 `terminal create --worktree` 的选择器。
+ */
+export async function resolveDeliveryWorktreeSelector(
+  runner: ExecFileRunner,
+  binary: string,
+  config: DeliveryWorktreeConfig = {}
+): Promise<string> {
+  const configured = (config.deliveryWorktree || '').trim()
+  if (configured) {
+    return WORKTREE_SELECTOR_PREFIX.test(configured) ? configured : `path:${configured}`
+  }
+  let parsed: unknown = null
+  try {
+    const res = await runner(binary, ['worktree', 'ps', '--json'])
+    if (res.exitCode === 0) parsed = JSON.parse(res.stdout || '{}')
+  } catch {
+    parsed = null
+  }
+  const worktrees = isRecord(parsed) && isRecord(parsed.result) && Array.isArray(parsed.result.worktrees)
+    ? parsed.result.worktrees.filter(isRecord)
+    : []
+  const botName = (config.defaultBotName || '').trim()
+  const isFolder = (w: Record<string, unknown>) => w.workspaceKind === 'folder-workspace'
+  const eligible = worktrees.filter((w) => w.isActive !== false)
+  const candidates = eligible.length ? eligible : worktrees
+  const pick =
+    candidates.find((w) => isFolder(w) && botName && w.displayName === botName) ||
+    candidates.find((w) => isFolder(w) && typeof w.path === 'string' && w.path.includes('/bots/')) ||
+    [...candidates]
+      .sort((a, b) => Number(b.lastActivityAt || b.sortOrder || 0) - Number(a.lastActivityAt || a.sortOrder || 0))
+      .find(isFolder) ||
+    candidates[0]
+  if (pick) {
+    const path = typeof pick.path === 'string' ? pick.path.trim() : ''
+    const id = typeof pick.worktreeId === 'string' ? pick.worktreeId.trim() : ''
+    if (path) return `path:${path}`
+    if (id) return id
+  }
+  throw new Error(
+    '未检测到可用的 Orca 投递工作区：请在「设置 → 账号与连接 → 投递终端工作区」填写 Bot 所在文件夹路径或工作区选择器（如 path:/.../bots/...），保存后重试。'
+  )
+}
+
 /**
  * 为后台 Worker 管理独立的 Orca 投递终端，避免占用用户的终端邮箱。
  * @param runner 本机 CLI 执行器。
  * @param scriptPath 网关 MCP 路径，用于定位所属工作区。
+ * @param getConfig 动态读取当前投递工作区配置（留空时自动检测）。
  * @returns 供 Bot 投递使用的命令执行器和停用清理入口。
  */
-export function createBotDeliveryRunner(runner: ExecFileRunner, scriptPath = DEFAULT_MCP_SCRIPT_PATH) {
+export function createBotDeliveryRunner(
+  runner: ExecFileRunner,
+  scriptPath = DEFAULT_MCP_SCRIPT_PATH,
+  getConfig: () => DeliveryWorktreeConfig = () => ({})
+) {
   /** 并发消息共用创建过程，句柄只来自本实例的创建回执。 */
   let pending: Promise<string> | undefined
   /** 保留五分钟回执窗口，与网关令牌有效期一致。 */
@@ -807,9 +873,10 @@ export function createBotDeliveryRunner(runner: ExecFileRunner, scriptPath = DEF
    * @returns 唯一的网关发送方句柄。
    */
   async function createSender(): Promise<string> {
-    /** active 从 cwd 解析工作区，不能使用 Orca.app 的默认目录。 */
+    /** 显式指定工作区选择器，避免 --worktree active 依赖 cwd 落在 Orca 工作区内。 */
+    const selector = await resolveDeliveryWorktreeSelector(runner, binary, getConfig())
     const created = await runner(binary, [
-      'terminal', 'create', '--worktree', 'active', '--title', '钉钉网关 · 临时投递', '--json'
+      'terminal', 'create', '--worktree', selector, '--title', '钉钉网关 · 临时投递', '--json'
     ], undefined, dirname(scriptPath))
     /** CLI 结构化错误也可能位于 stdout。 */
     const receipt: unknown = JSON.parse(created.stdout || '{}')

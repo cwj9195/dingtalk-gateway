@@ -59,6 +59,7 @@ import {
   parseOrcaBotToolsOutput,
   resolveOrcaBotTarget,
   resolveOrcaCliBin,
+  resolveDeliveryWorktreeSelector,
   resolveRealNodePath
 } from './routing'
 import { overlappingRules, parseRule } from './rules'
@@ -279,6 +280,41 @@ describe('确定性单胜者路由优先级', () => {
   })
 })
 
+describe('投递终端工作区解析（配置项与自动检测）', () => {
+  test('优先使用用户配置的路径或选择器，留空时按 Bot 名称自动检测，检测不到给出配置提示', async () => {
+    const psOutput = JSON.stringify({ ok: true, result: { worktrees: [
+      { workspaceKind: 'folder-workspace', worktreeId: 'folder:other', path: '/tmp/bots/other', displayName: '其他助理', isActive: true, lastActivityAt: 99 },
+      { workspaceKind: 'folder-workspace', worktreeId: 'folder:target', path: '/tmp/bots/my-bot', displayName: '我的助理', isActive: true, lastActivityAt: 10 }
+    ] } })
+    const runner = async (_cmd: string, args: readonly string[]) =>
+      args[0] === 'worktree'
+        ? { stdout: psOutput, stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: '', exitCode: 1 }
+
+    assert.equal(
+      await resolveDeliveryWorktreeSelector(runner, 'orca', { deliveryWorktree: '/custom/bot-folder' }),
+      'path:/custom/bot-folder'
+    )
+    assert.equal(
+      await resolveDeliveryWorktreeSelector(runner, 'orca', { deliveryWorktree: 'folder:fixed' }),
+      'folder:fixed'
+    )
+    assert.equal(
+      await resolveDeliveryWorktreeSelector(runner, 'orca', { defaultBotName: '我的助理' }),
+      'path:/tmp/bots/my-bot'
+    )
+    assert.equal(
+      await resolveDeliveryWorktreeSelector(runner, 'orca', { defaultBotName: '不存在的助理' }),
+      'path:/tmp/bots/other'
+    )
+    const emptyRunner = async () => ({ stdout: '{"ok":true,"result":{"worktrees":[]}}', stderr: '', exitCode: 0 })
+    await assert.rejects(
+      resolveDeliveryWorktreeSelector(emptyRunner, 'orca', { defaultBotName: '我的助理' }),
+      /投递终端工作区/
+    )
+  })
+})
+
 describe('会话映射、--body-file 临时文件清理与失效自动轮转', () => {
   test('投递超时结果未知时不申请新终端，也不重复发送', async () => {
     /** 执行次数同时覆盖投递和终端管理命令。 */
@@ -357,8 +393,18 @@ describe('会话映射、--body-file 临时文件清理与失效自动轮转', (
     /** 隔离真实终端，验证创建时的工作区及释放顺序。 */
     const deliveryRunner = createBotDeliveryRunner(async (_cmd, args, _env, cwd) => {
       steps.push(args.slice(0, 2).join(' '))
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          stdout: JSON.stringify({ ok: true, result: { worktrees: [
+            { workspaceKind: 'folder-workspace', worktreeId: 'folder:test', path: '/tmp/bots/test-bot', displayName: '测试助理', isActive: true }
+          ] } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
       if (args[1] === 'create') {
         assert.ok(cwd?.endsWith('/mcp'))
+        assert.ok(args.includes('path:/tmp/bots/test-bot'))
         assert.ok(!args.includes('--focus'))
         return { exitCode: 0, stdout: '{"ok":true,"result":{"terminal":{"handle":"term_gateway"}}}', stderr: '' }
       }
@@ -389,7 +435,7 @@ describe('会话映射、--body-file 临时文件清理与失效自动轮转', (
       await deliveryRunner.dispose()
     }
     assert.deepEqual(steps, [
-      'orchestration send', 'terminal create', 'orchestration send',
+      'orchestration send', 'worktree ps', 'terminal create', 'orchestration send',
       'terminal show', 'orchestration send', 'terminal close'
     ])
 
