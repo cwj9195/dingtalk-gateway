@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "dingtalk-gateway",
-  "name": "钉钉网关",
+  "name": "钉钉网关（非官方）",
   "version": "1.0.1",
-  "description": "在 Orca 中收发钉钉消息：支持 AI 自动回复、草稿审核、人工接管与多助理路由，开箱即用。",
+  "description": "非官方社区插件（Unofficial，与钉钉官方无隶属或背书关系）。在 Orca 中收发钉钉消息：支持 AI 自动回复、草稿审核、人工接管与多助理路由，开箱即用。",
   "engines": {
     "orca": ">=1.4.291"
   },

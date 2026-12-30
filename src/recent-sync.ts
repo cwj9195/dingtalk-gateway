@@ -155,14 +155,28 @@ export async function fetchRecentDingTalkChats(params: {
 /**
  * 将钉钉头像 mediaId（如 `@lADPBbCc1drVljXNAenNAek`）解码为静态 CDN URL。
  * mediaId 去掉 `@` 后整体为 Base64url 编码的 MessagePack `[typeCode, id64, height, width]`。
+ * 若输入为直链 URL，仅允许 `https://` 协议的钉钉/阿里 CDN 域名（`*.dingtalk.com`、`*.alicdn.com`）。
  *
- * @param mediaId 钉钉头像 mediaId 或 http(s) URL。
+ * @param mediaId 钉钉头像 mediaId 或 https 钉钉 CDN URL。
  * @returns 可下载的 https 头像 URL 或 undefined。
  */
 export function resolveDingTalkAvatarMediaUrl(mediaId: string): string | undefined {
   const raw = mediaId.trim()
   if (!raw) return undefined
-  if (/^https?:\/\//i.test(raw)) return raw
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw)
+      const hostname = parsed.hostname.toLowerCase()
+      const isAllowedHost =
+        hostname === 'dingtalk.com' ||
+        hostname.endsWith('.dingtalk.com') ||
+        hostname === 'alicdn.com' ||
+        hostname.endsWith('.alicdn.com')
+      return parsed.protocol === 'https:' && isAllowedHost ? raw : undefined
+    } catch {
+      return undefined
+    }
+  }
   if (!raw.startsWith('@') || raw.length < 4) return undefined
   const cleanId = raw.slice(1)
   try {

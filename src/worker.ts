@@ -120,6 +120,7 @@ import {
 import {
   attachOrcaBotMcp,
   checkOrcaBotMcpStatus,
+  detachOrcaBotMcp,
   createBotDeliveryRunner,
   resolveDeliveryWorktreeSelector,
   defaultExecFileRunner,
@@ -1920,6 +1921,18 @@ export class DingTalkGatewayRuntime {
       }
     }
 
+    if (pathname === '/api/bots/mcp-detach') {
+      const botName = typeof body.botName === 'string' ? body.botName.trim() : ''
+      if (!botName) {
+        return { status: 400, body: { ok: false, error: 'invalid_params', message: '缺少 botName' } }
+      }
+      const res = await this.detachBotMcp(botName)
+      return {
+        status: res.ok ? 200 : 500,
+        body: { ...res, snapshot: this.getSnapshot() }
+      }
+    }
+
     if (pathname === '/api/sources/organize') {
       try {
         this.sourceStore.organize(String(body.sourceKey), String(body.action),
@@ -2610,6 +2623,35 @@ export class DingTalkGatewayRuntime {
       summary: res.ok
         ? `已为 Bot「${botName}」挂载单 Bot 隔离 MCP (dingtalk-gateway)`
         : `为 Bot「${botName}」挂载 MCP 失败：${res.error ?? '未知错误'}`,
+      botName
+    })
+    this.broadcastState()
+    return res
+  }
+
+  /**
+   * 从指定 Orca Bot 解除挂载 `dingtalk-gateway` 隔离 MCP。
+   *
+   * @param botName 目标 Orca Bot 名称。
+   * @returns 解除挂载结果与最新状态。
+   */
+  private async detachBotMcp(
+    botName: string
+  ): Promise<{ ok: boolean; status: BotMcpStatus; error?: string }> {
+    const res = await detachOrcaBotMcp({
+      orcaBin: this.adapter.resolveOrcaCliBin(),
+      botName,
+      execRunner: this.adapter.execRunner,
+      now: this.adapter.now()
+    })
+    if (res.status.botName) {
+      this.botMcpStatus[res.status.botName] = res.status
+    }
+    this.recordAudit({
+      action: res.ok ? 'inbound_routed' : 'system_error',
+      summary: res.ok
+        ? `已为 Bot「${botName}」卸载单 Bot 隔离 MCP (dingtalk-gateway)`
+        : `为 Bot「${botName}」卸载 MCP 失败：${res.error ?? '未知错误'}`,
       botName
     })
     this.broadcastState()

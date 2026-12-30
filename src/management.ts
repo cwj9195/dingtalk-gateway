@@ -208,7 +208,7 @@ export const managementScript = String.raw`
           (rules.length ? '<small>关联规则：' + e(rules.map(r => (r.name || r.id) + (r.enabled ? '' : '（停用）')).join('、')) + '</small>' : '') +
           '<details class="manage-tech-fold"><summary>技术连接状态（' + e(mcp?.error ? '检测失败' : mcp?.mounted ? 'MCP 已挂载' : mcp ? 'MCP 未挂载' : '未检测') + '）</summary>' +
             '<div style="margin-top:6px;">引擎：' + e(bot?.agent || '未知') + (mcp?.detail ? ' · ' + e(mcp.detail) : '') + (mcp?.error ? ' · ' + e(mcp.error) : '') + '</div>' +
-            '<div class="btn-group" style="margin-top:8px;border:0;padding:0;">' + action('check', name, '检测连接') + (mcp?.mounted ? '' : action('attach', name, '连接回复工具')) + '</div>' +
+            '<div class="btn-group" style="margin-top:8px;border:0;padding:0;">' + action('check', name, '检测连接') + (mcp?.mounted ? action('detach', name, '卸载 MCP') : action('attach', name, '连接回复工具')) + '</div>' +
           '</details>' +
           (!primary && bot && !bot.paused ? '<div class="btn-group">' + action('default', name, '设为默认助理') + '</div>' : '') + '</article>');
       }
@@ -426,7 +426,9 @@ export const managementScript = String.raw`
           state.snapshot = (await apiPost('/api/settings', {defaultBotName: key})).snapshot;
         } else {
           if (op === 'attach' && !window.confirm('为「' + key + '」挂载钉钉网关 MCP？')) return;
-          state.snapshot = (await apiPost(op === 'check' ? '/api/bots/mcp-status' : '/api/bots/mcp-attach', {botName:key})).snapshot;
+          if (op === 'detach' && !window.confirm('从「' + key + '」卸载钉钉网关 MCP？')) return;
+          const endpoint = op === 'check' ? '/api/bots/mcp-status' : op === 'detach' ? '/api/bots/mcp-detach' : '/api/bots/mcp-attach';
+          state.snapshot = (await apiPost(endpoint, {botName:key})).snapshot;
         }
         showToast(op === 'check' ? '已更新检测结果' : '已更新');
       } catch (err) { showToast(err.message, 'danger'); }

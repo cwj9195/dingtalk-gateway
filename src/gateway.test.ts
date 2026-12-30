@@ -12,7 +12,7 @@
  * 全程使用 Mock，绝不发送任何真实钉钉消息。
  */
 import { computeOverviewMetrics, describeFailureReason } from './analytics'
-import { composeGroupAvatar } from './recent-sync'
+import { composeGroupAvatar, resolveDingTalkAvatarMediaUrl } from './recent-sync'
 import { renderWebConsoleHtml } from './web-console'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -43,6 +43,7 @@ import { downloadInboundMedia, isSafeMediaFilename } from './media'
 import {
   buildDwsUserSendArgs,
   extractSentMessageId,
+  isSessionWebhookUsable,
   parseDwsBotSearchOutput,
   parseReadStatusOutput,
   sendDingTalkReply
@@ -679,6 +680,55 @@ describe('bridge 默认 dws_user 发信与企业机器人读写分离出站执�
     assert.equal(calls[0][contentIdx + 1], '<@open_sender_88> 问题已定位，预计下午修复。')
   })
 
+  test('isSessionWebhookUsable 与 resolveDingTalkAvatarMediaUrl 仅放行可信 HTTPS 钉钉域名', () => {
+    const now = 100_000
+    assert.equal(
+      isSessionWebhookUsable('https://oapi.dingtalk.com/robot/sendBySession?session=ok', now + 60_000, now),
+      true
+    )
+    assert.equal(
+      isSessionWebhookUsable('https://dingtalk.com/robot/sendBySession?session=ok', now + 60_000, now),
+      true
+    )
+    assert.equal(
+      isSessionWebhookUsable('http://oapi.dingtalk.com/robot/sendBySession?session=http', now + 60_000, now),
+      false
+    )
+    assert.equal(
+      isSessionWebhookUsable('https://evil.example.com/hook', now + 60_000, now),
+      false
+    )
+    assert.equal(
+      isSessionWebhookUsable('https://evil-dingtalk.com/hook', now + 60_000, now),
+      false
+    )
+    assert.equal(
+      isSessionWebhookUsable('not-a-url', now + 60_000, now),
+      false
+    )
+
+    assert.equal(
+      resolveDingTalkAvatarMediaUrl('https://static-legacy.dingtalk.com/media/avatar.jpg'),
+      'https://static-legacy.dingtalk.com/media/avatar.jpg'
+    )
+    assert.equal(
+      resolveDingTalkAvatarMediaUrl('https://img.alicdn.com/imgextra/avatar.png'),
+      'https://img.alicdn.com/imgextra/avatar.png'
+    )
+    assert.equal(
+      resolveDingTalkAvatarMediaUrl('http://static-legacy.dingtalk.com/media/avatar.jpg'),
+      undefined
+    )
+    assert.equal(
+      resolveDingTalkAvatarMediaUrl('https://evil.example.com/avatar.png'),
+      undefined
+    )
+    assert.equal(
+      resolveDingTalkAvatarMediaUrl('https://evil-alicdn.com/avatar.png'),
+      undefined
+    )
+  })
+
   test('bot_first / auto_bot 模式：优先 sessionWebhook -> dws_bot -> 默认禁止降级，显式开启才允许 dws_user', async () => {
     const fetchCalls: Array<{ url: string; body: string }> = []
     const execCalls: Array<{ cmd: string; args: readonly string[] }> = []
@@ -1072,6 +1122,10 @@ describe('Worker 端到端链路：常驻回环、Web Console 安全边界 + SSE
           orcaToolCalls.push(args)
           if (args[2] === 'add') {
             mcpMounted = true
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          }
+          if (args[2] === 'rm') {
+            mcpMounted = false
             return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
           }
           return {
@@ -1474,6 +1528,16 @@ describe('Worker 端到端链路：常驻回环、Web Console 安全边界 + SSE
 
     const mcpAfter = await apiPost('/api/bots/mcp-status', { botName: '研发专项Bot' })
     assert.equal((mcpAfter.data.status as { mounted: boolean }).mounted, true)
+
+    // 卸载 MCP（验证使用安全参数数组） -> 再检测（未挂载）
+    const mcpDetach = await apiPost('/api/bots/mcp-detach', { botName: '研发专项Bot' })
+    assert.equal(mcpDetach.status, 200)
+    assert.equal(mcpDetach.data.ok, true)
+    const rmCall = orcaToolCalls.find((a) => a[2] === 'rm')
+    assert.deepEqual(rmCall, ['bot', 'tools', 'rm', 'dingtalk-gateway', '--bot', '研发专项Bot', '--json'])
+
+    const mcpDetached = await apiPost('/api/bots/mcp-status', { botName: '研发专项Bot' })
+    assert.equal((mcpDetached.data.status as { mounted: boolean }).mounted, false)
 
     assert.deepEqual(worker.refusals, [])
     await worker.request('gateway.takeover', { sourceKey, duration: '15m' })
