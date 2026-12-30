@@ -1301,3 +1301,63 @@ export async function attachOrcaBotMcp(params: {
     }
   }
 }
+
+/**
+ * 从指定单个 Orca Bot 解除挂载 `dingtalk-gateway` 隔离 MCP Server。
+ * 严格使用参数数组调用 Orca CLI，避免 shell 注入；若回查确认已未挂载则按幂等成功返回。
+ *
+ * @param params Orca CLI 路径、目标 Bot 名称、可选命令执行器与时间戳。
+ * @returns 解除挂载执行结果与最新 MCP 状态。
+ */
+export async function detachOrcaBotMcp(params: {
+  readonly orcaBin: string
+  readonly botName: string
+  readonly execRunner?: ExecFileRunner
+  readonly now?: number
+}): Promise<{ ok: boolean; status: BotMcpStatus; error?: string }> {
+  const runner = params.execRunner ?? defaultExecFileRunner
+  const now = params.now ?? Date.now()
+  const safeName = params.botName.trim()
+  if (!safeName) {
+    const error = '目标 Bot 名称不能为空'
+    return { ok: false, error, status: { botName: '', mounted: false, checkedAt: now, error } }
+  }
+
+  const res = await runner(params.orcaBin, [
+    'bot',
+    'tools',
+    'rm',
+    'dingtalk-gateway',
+    '--bot',
+    safeName,
+    '--json'
+  ])
+
+  if (res.exitCode !== 0) {
+    // 若该 Bot 实际已未挂载 dingtalk-gateway，回查确认后幂等返回成功
+    const verify = await checkOrcaBotMcpStatus({
+      orcaBin: params.orcaBin,
+      botName: safeName,
+      execRunner: runner,
+      now
+    })
+    if (!verify.mounted && !verify.error) {
+      return { ok: true, status: verify }
+    }
+    const error = (res.stderr || res.stdout || '执行 orca bot tools rm 失败').trim()
+    return {
+      ok: false,
+      error,
+      status: { botName: safeName, mounted: verify.mounted, checkedAt: now, error }
+    }
+  }
+
+  return {
+    ok: true,
+    status: {
+      botName: safeName,
+      mounted: false,
+      checkedAt: now
+    }
+  }
+}

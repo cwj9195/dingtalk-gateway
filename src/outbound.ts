@@ -139,7 +139,8 @@ export function buildDeterministicIdempotencyKey(seed: string): string {
 }
 
 /**
- * 判断 sessionWebhook 是否存在且尚未过期（预留 10 秒安全余量）。
+ * 判断 sessionWebhook 是否为合法的钉钉 HTTPS 地址且尚未过期（预留 10 秒安全余量）。
+ * 仅允许 `https://` 协议且主机名属于 `dingtalk.com` 或 `*.dingtalk.com`，防止异常 URL 触发非预期外发请求。
  *
  * @param webhook sessionWebhook URL。
  * @param expiredTime 过期毫秒时间戳。
@@ -151,7 +152,19 @@ export function isSessionWebhookUsable(
   expiredTime: number | undefined,
   now: number
 ): webhook is string {
-  if (!webhook || webhook.trim().length === 0) return false
+  if (!webhook) return false
+  const trimmed = webhook.trim()
+  if (trimmed.length === 0) return false
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  const hostname = parsed.hostname.toLowerCase()
+  if (parsed.protocol !== 'https:' || (hostname !== 'dingtalk.com' && !hostname.endsWith('.dingtalk.com'))) {
+    return false
+  }
   if (expiredTime !== undefined && now >= expiredTime - 10_000) return false
   return true
 }

@@ -1624,6 +1624,7 @@ ${consoleViewsCss}
           '<span>工具操作对象 · ' + escapeHtml(boundBot) + '</span>' +
           '<button id="checkMcpBtn">检测 MCP</button>' +
           '<button id="attachMcpBtn" class="primary">一键挂载 MCP</button>' +
+          '<button id="detachMcpBtn">卸载 MCP</button>' +
           '<button id="resetSessionBtn">开启新上下文</button>' +
         '</div>' +
       '</div>' +
@@ -1698,6 +1699,15 @@ ${consoleViewsCss}
         const res = await apiPost('/api/bots/mcp-attach', { botName: boundBot });
         state.snapshot = res.snapshot;
         showToast(res.ok ? ('已为 ' + boundBot + ' 挂载单 Bot 隔离 MCP') : (res.error || '挂载失败'), res.ok ? 'success' : 'danger');
+        refreshDetails();
+      } catch (err) { showToast(err.message, 'danger'); }
+    };
+    $('detachMcpBtn').onclick = async () => {
+      if (!window.confirm('从「' + boundBot + '」卸载 dingtalk-gateway MCP？')) return;
+      try {
+        const res = await apiPost('/api/bots/mcp-detach', { botName: boundBot });
+        state.snapshot = res.snapshot;
+        showToast(res.ok ? ('已从 ' + boundBot + ' 卸载 dingtalk-gateway MCP') : (res.error || '卸载失败'), res.ok ? 'success' : 'danger');
         refreshDetails();
       } catch (err) { showToast(err.message, 'danger'); }
     };

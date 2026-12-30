@@ -1,6 +1,8 @@
-# 钉钉网关（Orca 插件）
+# 钉钉网关（非官方 Orca 社区插件）
 
 ![钉钉网关主封面](./assets/banner.png)
+
+> **非官方声明**：本插件为独立社区开发的非官方插件（Unofficial），与钉钉（DingTalk）官方无隶属、合作或背书关系。
 
 在 Orca 中直接收发钉钉消息，支持 AI 自动回复、草稿审核、人工接管与独立网页版，开箱即用。
 
@@ -83,6 +85,30 @@ orca plugin update cwj9195.dingtalk-gateway
 - **权限最小化**：仅声明必要 capabilities，不声明全局 `contributes.mcpServers`，通过独立 stdio MCP（`mcp/dingtalk-reply-mcp.mjs`）仅暴露 `dingtalk_submit_reply` 与 `dingtalk_skip_reply`。
 - **本机隔离存储**：来源历史（`~/.orca/dingtalk-gateway/sources.json`）与运行时令牌（`runtime.json`）均为 `0600` 权限，回环服务启用 `Host` 防 DNS Rebinding、`HttpOnly; SameSite=Strict` Cookie 与同源校验。
 - **自动会话滚动**：单会话默认 `maxTurnsPerChat: 20`，超限时自动轮换新会话避免上下文膨胀。
+
+---
+
+## 卸载与完整清理
+
+如果曾为某个 Orca Bot 挂载过 `dingtalk-gateway` 隔离 MCP，卸载插件不会自动移除该 Bot 配置项。请按以下顺序清理：
+
+1. **解除 Bot MCP 挂载**（也可在网页版「会话详情 → 助理工具与运行状态」或「助理与规则 → 技术连接状态」中点击 **「卸载 MCP」**）：
+
+   ```bash
+   orca bot tools rm dingtalk-gateway --bot "<Bot 名称>"
+   ```
+
+2. **卸载插件**（或在 Orca **设置 → 插件** 中卸载）：
+
+   ```bash
+   orca plugin uninstall cwj9195.dingtalk-gateway
+   ```
+
+3. **清理本机数据目录**（包含来源历史 `sources.json` 与运行时令牌 `runtime.json`）：
+
+   ```bash
+   rm -rf ~/.orca/dingtalk-gateway/
+   ```
 
 ---
 
